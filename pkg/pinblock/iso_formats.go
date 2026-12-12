@@ -108,14 +108,16 @@ func decodeISO1(pinBlockHex, _ string) (string, error) { // PAN is not used for 
 	return decodedPin, nil
 }
 
+const iso2BlockHexLen = 16
+
 // ISO Format 2 (ISO 9564-1:2017 Format 2).
 // Thales Format 34.
 func encodeISO2(pin, _ string) (string, error) { // PAN is not used for ISO2 encoding
-	// Block: '2' + PIN Length (1 hex char) + PIN + 'F' padding.
+	// Block: '2' + PIN Length (1 hex char) + PIN + 'F' padding to 16 hex chars (8 bytes).
 	// Thales Spec: C N P P P P P/F P/F P/F P/F P/F P/F P/F P/F F F.
-	// C = X'2', N = len, P = PIN, F = X'F'.
+	// C = X'2', N = len (4..C), P = PIN, F = X'F'.
 	pinBlockStr := fmt.Sprintf("2%X%s", len(pin), pin)
-	for len(pinBlockStr) < 14 {
+	for len(pinBlockStr) < iso2BlockHexLen {
 		pinBlockStr += "F"
 	}
 
@@ -123,9 +125,9 @@ func encodeISO2(pin, _ string) (string, error) { // PAN is not used for ISO2 enc
 }
 
 func decodeISO2(pinBlockHex, _ string) (string, error) { // PAN is not used for ISO2 decoding
-	if len(pinBlockHex) != 14 {
+	if len(pinBlockHex) != iso2BlockHexLen {
 		return "", fmt.Errorf(
-			"%w: iso2 pin block must be 14 hex characters",
+			"%w: iso2 pin block must be 16 hex characters",
 			errInvalidPinBlockLength,
 		)
 	}
@@ -163,7 +165,7 @@ func decodeISO2(pinBlockHex, _ string) (string, error) { // PAN is not used for 
 		}
 	}
 
-	// Validate padding is 'F'.
+	// Validate padding is 'F' through the end of the 16-hex-character block.
 	padding := pinBlockHex[pinEndIndex:]
 	for _, charRune := range padding {
 		if charRune != 'F' {

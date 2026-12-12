@@ -1,0 +1,188 @@
+package logic
+
+import (
+	"crypto/des" //nolint:gosec // 3DES is mandated by the Thales payShield and ISO 9564-1 protocols.
+	"encoding/hex"
+	"fmt"
+
+	"github.com/andrei-cloud/go_hsm/internal/errorcodes"
+	"github.com/andrei-cloud/go_hsm/pkg/cryptoutils"
+	"github.com/andrei-cloud/go_hsm/pkg/pinblock"
+)
+
+const (
+	hexDigitsPerByte  = 2
+	pinBlockByteLen   = 8
+	pinBlockHexLen    = pinBlockByteLen * hexDigitsPerByte
+	pinFormatCodeLen  = 2
+	pinLengthFieldLen = 2
+	panDigitsLen      = 12
+	docutelPadLen     = 9
+	visaUDKLen        = 16
+	visaOldPinLen     = 4
+	visaOldPinUDKLen  = visaOldPinLen + visaUDKLen
+)
+
+// readTaggedLMKKey parses a scheme-prefixed variant-LMK key ('U', 'T', or 'X'),
+// decrypts it under LMK using keyType, and returns the clear key and remaining input.
+func readTaggedLMKKey(cmd string, data []byte, keyType string) ([]byte, []byte, error) {
+	if len(data) < 1 {
+		logError(cmd + ": missing key scheme")
+
+		return nil, nil, errorcodes.Err15
+	}
+
+	scheme := data[0]
+	if scheme != 'U' && scheme != 'T' && scheme != 'X' {
+		logError(cmd + ": invalid key scheme")
+
+		return nil, nil, errorcodes.Err15
+	}
+
+	hexLen := getKeyLength(scheme) * hexDigitsPerByte
+	if len(data) < 1+hexLen {
+		logError(cmd + ": insufficient data for key")
+
+		return nil, nil, errorcodes.Err15
+	}
+
+	encBytes, err := hex.DecodeString(string(data[1 : 1+hexLen]))
+	if err != nil {
+		logError(cmd + ": invalid key hex format")
+
+		return nil, nil, errorcodes.Err15
+	}
+
+	clearKey, err := LMKProviderInstance.DecryptUnderLMK(encBytes, keyType, scheme)
+	if err != nil {
+		logError(cmd + ": failed to decrypt key under LMK")
+
+		return nil, nil, errorcodes.Err68
+	}
+
+	return clearKey, data[1+hexLen:], nil
+}
+
+// cryptPinBlock encrypts or decrypts a single 8-byte PIN block under clearKey using 3DES.
+func cryptPinBlock(clearKey, block []byte, encrypt bool) ([]byte, error) {
+	if len(block) != pinBlockByteLen {
+		return nil, errorcodes.Err15
+	}
+
+	//nolint:gosec // 3DES is mandated by the Thales payShield and ISO 9564-1 protocols.
+	cipherBlock, err := des.NewTripleDESCipher(cryptoutils.PrepareTripleDESKey(clearKey))
+	if err != nil {
+		return nil, fmt.Errorf("pin block cipher: %w", err)
+	}
+
+	out := make([]byte, pinBlockByteLen)
+	if encrypt {
+		cipherBlock.Encrypt(out, block)
+	} else {
+		cipherBlock.Decrypt(out, block)
+	}
+
+	return out, nil
+}
+
+// effectiveParamKind returns the auxiliary parameter kind needed when translating
+// between srcFormat and dstFormat.
+func effectiveParamKind(srcFormat, dstFormat pinblock.PinBlockFormat) pinblock.FormatParamKind {
+	if kind := srcFormat.ParamKind(); kind != pinblock.ParamNone {
+		return kind
+	}
+
+	return dstFormat.ParamKind()
+}
+
+func readRequiredPrefix(cmd, missingMsg string, data []byte, length int) (string, error) {
+	if len(data) < length {
+		logError(cmd + ": " + missingMsg)
+
+		return "", errorcodes.Err15
+	}
+
+	return string(data[:length]), nil
+}
+
+// parsePinBlockExtraData extracts format-specific trailing data (PAN, Docutel pad,
+// or Visa UDK/old PIN) required by either srcFormat or dstFormat.
+func parsePinBlockExtraData(
+	cmd string,
+	srcFormat, dstFormat pinblock.PinBlockFormat,
+	data []byte,
+) (string, error) {
+	switch effectiveParamKind(srcFormat, dstFormat) {
+	case pinblock.ParamPAN:
+		return readRequiredPrefix(cmd, "missing PAN for PAN-based format", data, panDigitsLen)
+	case pinblock.ParamDocutelPad:
+		return readRequiredPrefix(cmd, "missing padding for Docutel format", data, docutelPadLen)
+	case pinblock.ParamVisaUDK:
+		return readRequiredPrefix(cmd, "missing UDK for Visa format 41", data, visaUDKLen)
+	case pinblock.ParamVisaOldPinUDK:
+		raw, err := readRequiredPrefix(cmd, "missing old PIN/UDK for Visa format 42", data, visaOldPinUDKLen)
+		if err != nil {
+			return "", err
+		}
+
+		return raw[:visaOldPinLen] + "|" + raw[visaOldPinLen:], nil
+	case pinblock.ParamNone:
+		return "", nil
+	default:
+		return "", nil
+	}
+}
+
+// translatePinBlock decrypts pinBlockHex under srcKey, decodes the clear PIN from srcFormat,
+// re-encodes it into dstFormat, and encrypts the resulting block under dstKey.
+func translatePinBlock(
+	cmd string,
+	srcKey, dstKey []byte,
+	pinBlockHex string,
+	srcFormat, dstFormat pinblock.PinBlockFormat,
+	extra string,
+) (string, []byte, error) {
+	inPin, err := hex.DecodeString(pinBlockHex)
+	if err != nil || len(inPin) != pinBlockByteLen {
+		logError(cmd + ": failed to decode PIN block hex")
+
+		return "", nil, errorcodes.Err15
+	}
+
+	plain, err := cryptPinBlock(srcKey, inPin, false)
+	if err != nil {
+		logError(fmt.Sprintf("%s: source key cipher error: %v", cmd, err))
+
+		return "", nil, err
+	}
+
+	clearPin, err := pinblock.DecodePinBlock(hex.EncodeToString(plain), extra, srcFormat)
+	if err != nil {
+		logError(fmt.Sprintf("%s: failed to decode PIN block: %v", cmd, err))
+
+		return "", nil, errorcodes.Err20
+	}
+
+	newBlockHex, err := pinblock.EncodePinBlock(clearPin, extra, dstFormat)
+	if err != nil {
+		logError(fmt.Sprintf("%s: failed to encode PIN block: %v", cmd, err))
+
+		return "", nil, errorcodes.Err15
+	}
+
+	newBlockBytes, err := hex.DecodeString(newBlockHex)
+	if err != nil || len(newBlockBytes) != pinBlockByteLen {
+		logError(cmd + ": failed to decode new PIN block hex")
+
+		return "", nil, errorcodes.Err15
+	}
+
+	out, err := cryptPinBlock(dstKey, newBlockBytes, true)
+	if err != nil {
+		logError(fmt.Sprintf("%s: destination key cipher error: %v", cmd, err))
+
+		return "", nil, err
+	}
+
+	return clearPin, out, nil
+}

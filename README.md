@@ -282,8 +282,7 @@ internal/
   commands/plugins/   # per-command plugin stubs (A0..KQ)
   config/             # viper configuration (flags > env > file > defaults)
   errorcodes/         # HSM error-code catalogue
-  hsm/                # core HSM service + logic/ command implementations
-  pinblock/           # PIN block helpers
+  hsm/                # core HSM service, LMK registry + logic/ command implementations
   plugins/            # plugin manager: loading, pooling, hot-reload
   server/             # TCP server (anet) + request routing
 pkg/                  # importable packages: crypto, cryptoutils, hsmplugin,

@@ -3,8 +3,9 @@ package pb
 
 import (
 	"fmt"
+	"text/tabwriter"
 
-	"github.com/andrei-cloud/go_hsm/internal/pinblock"
+	"github.com/andrei-cloud/go_hsm/pkg/pinblock"
 	"github.com/spf13/cobra"
 )
 
@@ -112,8 +113,10 @@ and the format code that was used to create the PIN block.`,
 	return cmd, nil
 }
 
+const formatTabPadding = 2
+
 func newFormatsCommand() *cobra.Command {
-	cmd := &cobra.Command{
+	return &cobra.Command{ //nolint:exhaustruct_v5 // only command metadata and RunE are needed.
 		Use:   "formats",
 		Short: "List supported PIN block formats",
 		Long: `List all supported PIN block formats with their descriptions.
@@ -122,8 +125,6 @@ Shows the format code and a brief description of each supported format.`,
   go_hsm pinblock formats`,
 		RunE: runFormats,
 	}
-
-	return cmd
 }
 
 func runCreate(cmd *cobra.Command, _ []string) error {
@@ -131,9 +132,14 @@ func runCreate(cmd *cobra.Command, _ []string) error {
 	pan, _ := cmd.Flags().GetString("pan")
 	formatCode, _ := cmd.Flags().GetString("format")
 
-	result, err := pinblock.GeneratePinBlock(pin, pan, formatCode)
+	format, err := pinblock.ParseThalesFormat(formatCode)
 	if err != nil {
-		return err
+		return fmt.Errorf("parse format code: %w", err)
+	}
+
+	result, err := pinblock.EncodePinBlock(pin, pan, format)
+	if err != nil {
+		return fmt.Errorf("encode pin block: %w", err)
 	}
 
 	cmd.Printf("PIN block generated (format %s): %s\n", formatCode, result)
@@ -146,9 +152,14 @@ func runExtract(cmd *cobra.Command, _ []string) error {
 	pan, _ := cmd.Flags().GetString("pan")
 	formatCode, _ := cmd.Flags().GetString("format")
 
-	result, err := pinblock.ExtractPinBlock(pinblockHex, pan, formatCode)
+	format, err := pinblock.ParseThalesFormat(formatCode)
 	if err != nil {
-		return err
+		return fmt.Errorf("parse format code: %w", err)
+	}
+
+	result, err := pinblock.DecodePinBlock(pinblockHex, pan, format)
+	if err != nil {
+		return fmt.Errorf("decode pin block: %w", err)
 	}
 
 	cmd.Printf("PIN extracted (format %s): %s\n", formatCode, result)
@@ -157,6 +168,16 @@ func runExtract(cmd *cobra.Command, _ []string) error {
 }
 
 func runFormats(cmd *cobra.Command, _ []string) error {
-	pinblock.PrintSupportedFormats(cmd.OutOrStdout())
+	writer := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, formatTabPadding, ' ', 0)
+	_, _ = fmt.Fprintln(writer, "format\tdescription")
+
+	for _, info := range pinblock.SupportedThalesFormats() {
+		_, _ = fmt.Fprintf(writer, "%s\t%s\n", info.Code, info.Description)
+	}
+
+	if err := writer.Flush(); err != nil {
+		return fmt.Errorf("flush formats output: %w", err)
+	}
+
 	return nil
 }

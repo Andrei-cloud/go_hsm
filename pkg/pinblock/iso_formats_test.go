@@ -146,13 +146,13 @@ func TestISO2(t *testing.T) {
 			name: "valid iso2",
 			pin:  "1234",
 			pan:  "0000000000000",
-			want: "241234FFFFFFFF",
+			want: "241234FFFFFFFFFF",
 		},
 		{
 			name: "valid iso2 longer pin",
 			pin:  "123456789012",
 			pan:  "0000000000000",
-			want: "2C123456789012",
+			want: "2C123456789012FF",
 		},
 	}
 

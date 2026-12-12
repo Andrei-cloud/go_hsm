@@ -1,13 +1,11 @@
 package logic
 
 import (
-	"crypto/des"
 	"encoding/hex"
 	"fmt"
 	"slices"
 
 	"github.com/andrei-cloud/go_hsm/internal/errorcodes"
-	"github.com/andrei-cloud/go_hsm/internal/hsm"
 	"github.com/andrei-cloud/go_hsm/pkg/cryptoutils"
 	"github.com/andrei-cloud/go_hsm/pkg/pinblock"
 )
@@ -70,6 +68,12 @@ func ExecuteEC(input []byte) ([]byte, error) {
 	var pvkScheme byte = 'U' // default scheme for double length key
 	const singleKeySize = 16 // 8 bytes = 16 hex chars
 	var decryptedPvk []byte
+
+	if len(data) == 0 {
+		logError("EC: missing PVK data")
+
+		return nil, errorcodes.Err15
+	}
 
 	if data[0] == 'U' {
 		logInfo("EC: processing double-length PVK with scheme")
@@ -183,12 +187,6 @@ func ExecuteEC(input []byte) ([]byte, error) {
 
 	// Decrypt PIN block with ZPK
 	logInfo("EC: preparing to decrypt PIN block")
-	cipher, err := des.NewTripleDESCipher(cryptoutils.PrepareTripleDESKey(decryptedZpk))
-	if err != nil {
-		logError("EC: failed to create ZPK cipher")
-		return nil, fmt.Errorf("create zpk cipher: %w", err)
-	}
-
 	encPin, err := hex.DecodeString(pinHex)
 	if err != nil {
 		logError("EC: invalid PIN block hex format")
@@ -196,12 +194,18 @@ func ExecuteEC(input []byte) ([]byte, error) {
 	}
 
 	logInfo("EC: decrypting PIN block with ZPK")
-	clearBlock := make([]byte, len(encPin))
-	cipher.Decrypt(clearBlock, encPin)
+
+	clearBlock, err := cryptPinBlock(decryptedZpk, encPin, false)
+	if err != nil {
+		logError("EC: failed to decrypt PIN block with ZPK")
+
+		return nil, fmt.Errorf("create zpk cipher: %w", err)
+	}
 	logDebug(fmt.Sprintf("EC: decrypted PIN block value: %x", clearBlock))
 
 	logInfo("EC: validating PIN block format")
-	pinFormat, err := hsm.GetPinBlockFormatFromThalesCode(formatCode)
+
+	pinFormat, err := pinblock.ParseThalesFormat(formatCode)
 	if err != nil {
 		logError(fmt.Sprintf("EC: invalid PIN block format code: %s", formatCode))
 		return nil, errorcodes.Err23
