@@ -121,11 +121,23 @@ Implemented as WASM plugins, with more extensible via the plugin system:
 | EC | Verify an Interchange PIN using the ABA PVV |
 | FA | Translate a ZPK from ZMK to LMK |
 | HC | Generate a TMK, TPK or PVK variant LMK key |
+| JC | Translate a PIN from TPK to LMK encryption (PIN under LMK: see the note below) |
+| JE | Translate a PIN from ZPK to LMK encryption (PIN under LMK: see the note below) |
+| JG | Translate a PIN from LMK to ZPK encryption (PIN under LMK: see the note below) |
 | NC | Network diagnostics (firmware version) |
 | NO | HSM status (mode 00; often used as a keep-alive) |
 | KQ | ARQC verification and/or ARPC generation |
 | M6 | Generate a MAC (ISO/IEC 9797-1 algorithm 1 or 3, TAK or ZAK, single block) |
 | M8 | Verify a MAC (ISO/IEC 9797-1 algorithm 1 or 3, TAK or ZAK, single block) |
+
+**PIN under LMK (JC, JE, JG).** Under the variant LMK, a PIN encrypted under the LMK is
+PIN length + 1 decimal digits, bound to the 12-digit account number, as on a payShield.
+The encoding is go_hsm's own (`cryptoutils.EncryptPINUnderLMK`, under LMK pair 02-03): it
+round-trips between go_hsm commands but is **not byte-compatible with a physical
+payShield**, so values cannot be exchanged with a real HSM. Opening one with another
+account number, or a changed value, answers `14` (a single check digit, so 1 in 10
+such values still opens to a wrong PIN). The PIN is encrypted and decrypted on the host
+side (`EncryptPINUnderLMK` / `DecryptPINUnderLMK` imports); plugins never see the LMK.
 
 ## Wire Protocol
 

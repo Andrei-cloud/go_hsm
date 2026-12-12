@@ -4,6 +4,7 @@ import (
 	"crypto/des"
 	"errors"
 
+	"github.com/andrei-cloud/go_hsm/internal/errorcodes"
 	"github.com/andrei-cloud/go_hsm/pkg/common"
 	"github.com/andrei-cloud/go_hsm/pkg/cryptoutils"
 	"github.com/andrei-cloud/go_hsm/pkg/hsmplugin"
@@ -165,4 +166,58 @@ func appendEncryptedKeyToResponse(resp []byte, keyScheme byte, encryptedKey []by
 	resp = append(resp, keyScheme)
 	keyLength := getKeyLength(keyScheme)
 	return append(resp, cryptoutils.Raw2B(encryptedKey[:keyLength])...)
+}
+
+// pinUnderLMKStatusLen is the length of the status prefix the host puts before a
+// PIN under LMK result ("00" on success, otherwise the HSM error code).
+const pinUnderLMKStatusLen = 2
+
+// encryptPINUnderLMK asks the host to encrypt a clear PIN under LMK pair 02-03.
+func encryptPINUnderLMK(pin, account string) (string, error) {
+	pinPtr, pinLen := hsmplugin.ToBuffer([]byte(pin)).AddressSize()
+	accPtr, accLen := hsmplugin.ToBuffer([]byte(account)).AddressSize()
+
+	return pinUnderLMKResult(wasmEncryptPINUnderLMK(pinPtr, pinLen, accPtr, accLen))
+}
+
+// decryptPINUnderLMK asks the host to open a PIN encrypted under LMK pair 02-03.
+func decryptPINUnderLMK(enc, account string) (string, error) {
+	encPtr, encLen := hsmplugin.ToBuffer([]byte(enc)).AddressSize()
+	accPtr, accLen := hsmplugin.ToBuffer([]byte(account)).AddressSize()
+
+	return pinUnderLMKResult(wasmDecryptPINUnderLMK(encPtr, encLen, accPtr, accLen))
+}
+
+// pinUnderLMKResult reads a status-prefixed host result: "00" + PIN, or an error code.
+func pinUnderLMKResult(buf uint64) (string, error) {
+	if buf == 0 {
+		return "", errorcodes.Err68
+	}
+
+	raw := hsmplugin.Buffer(buf).ToBytes()
+	if len(raw) < pinUnderLMKStatusLen {
+		return "", errorcodes.Err68
+	}
+
+	status := string(raw[:pinUnderLMKStatusLen])
+	if status != "00" {
+		return "", pinUnderLMKError(status)
+	}
+
+	return string(append([]byte(nil), raw[pinUnderLMKStatusLen:]...)), nil
+}
+
+// pinUnderLMKError maps a host status code to its HSM error (no package-level map:
+// TinyGo plugins).
+func pinUnderLMKError(code string) error {
+	switch code {
+	case errorcodes.Err14.CodeOnly():
+		return errorcodes.Err14
+	case errorcodes.Err15.CodeOnly():
+		return errorcodes.Err15
+	case errorcodes.Err24.CodeOnly():
+		return errorcodes.Err24
+	default:
+		return errorcodes.Err68
+	}
 }

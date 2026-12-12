@@ -29,6 +29,13 @@ type HSMInterface interface {
 
 	// FirmwareVersion returns the HSM firmware version.
 	FirmwareVersion() string
+
+	// EncryptPINUnderLMK encrypts a clear PIN under LMK pair 02-03, bound to the
+	// 12-digit account number (go_hsm's own encoding, see cryptoutils.EncryptPINUnderLMK).
+	EncryptPINUnderLMK(pin, account string) (string, error)
+
+	// DecryptPINUnderLMK opens a PIN encrypted by EncryptPINUnderLMK for the same account.
+	DecryptPINUnderLMK(enc, account string) (string, error)
 }
 
 // HSM represents the hardware security module server.
@@ -153,4 +160,42 @@ func (h *HSM) DecryptKeyWithVariantScheme(
 // FirmwareVersion returns the HSM firmware version.
 func (h *HSM) FirmwareVersion() string {
 	return h.firmwareVersion
+}
+
+// lmkPair0203Index is the LMK set index of LMK pair 02-03, which protects PINs.
+const lmkPair0203Index = 1
+
+// EncryptPINUnderLMK encrypts a clear PIN under LMK pair 02-03, bound to the
+// 12-digit account number.
+func (h *HSM) EncryptPINUnderLMK(pin, account string) (string, error) {
+	key := h.lmkPair0203()
+	defer clear(key)
+
+	enc, err := cryptoutils.EncryptPINUnderLMK(key, pin, account)
+	if err != nil {
+		return "", fmt.Errorf("encrypt pin under lmk: %w", err)
+	}
+
+	return enc, nil
+}
+
+// DecryptPINUnderLMK opens a PIN encrypted by EncryptPINUnderLMK for the same
+// account number.
+func (h *HSM) DecryptPINUnderLMK(enc, account string) (string, error) {
+	key := h.lmkPair0203()
+	defer clear(key)
+
+	pin, err := cryptoutils.DecryptPINUnderLMK(key, enc, account)
+	if err != nil {
+		return "", fmt.Errorf("decrypt pin under lmk: %w", err)
+	}
+
+	return pin, nil
+}
+
+// lmkPair0203 returns a copy of the LMK pair 02-03 key (left || right).
+func (h *HSM) lmkPair0203() []byte {
+	pair := h.VariantLmkSet[lmkPair0203Index]
+
+	return append(append([]byte{}, pair.Left...), pair.Right...)
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/andrei-cloud/go_hsm/internal/errorcodes"
 	"github.com/andrei-cloud/go_hsm/pkg/cryptoutils"
 )
 
@@ -36,6 +37,16 @@ func SetupTestLMKProvider() error {
 		RandomKey: testRandomKey,
 		FirmwareVersion: func() (string, error) {
 			return testFirmwareVersion, nil
+		},
+		EncryptPINUnderLMK: func(pin, account string) (string, error) {
+			enc, err := cryptoutils.EncryptPINUnderLMK(testKey, pin, account)
+
+			return enc, testPINUnderLMKError(err)
+		},
+		DecryptPINUnderLMK: func(enc, account string) (string, error) {
+			pin, err := cryptoutils.DecryptPINUnderLMK(testKey, enc, account)
+
+			return pin, testPINUnderLMKError(err)
 		},
 	})
 
@@ -89,4 +100,21 @@ func testRandomKey(length int) ([]byte, error) {
 	}
 
 	return result, nil
+}
+
+// testPINUnderLMKError maps cryptoutils PIN under LMK errors to HSM errors, as the
+// host does.
+func testPINUnderLMKError(err error) error {
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, cryptoutils.ErrPINUnderLMKInvalid):
+		return errorcodes.Err14
+	case errors.Is(err, cryptoutils.ErrPINUnderLMKLength):
+		return errorcodes.Err24
+	case errors.Is(err, cryptoutils.ErrPINUnderLMKAccount):
+		return errorcodes.Err15
+	default:
+		return errorcodes.Err68
+	}
 }
