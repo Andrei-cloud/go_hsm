@@ -6,13 +6,12 @@ import (
 
 	"github.com/andrei-cloud/go_hsm/internal/config"
 	"github.com/spf13/cobra"
-	"github.com/spf13/viper"
 )
-
-var cfgFile string
 
 // NewRootCommand creates and returns the root command with all subcommands.
 func NewRootCommand() (*cobra.Command, error) {
+	var cfgFile string
+
 	rootCmd := &cobra.Command{
 		Use:     "go_hsm",
 		Version: "0.4.1",
@@ -22,7 +21,8 @@ and other cryptographic functions for payment card processing.`,
 		SilenceErrors: true,
 		SilenceUsage:  true,
 		PersistentPreRunE: func(_ *cobra.Command, _ []string) error {
-			// Initialize configuration before running any command.
+			config.SetConfigFile(cfgFile)
+
 			if err := config.Initialize(); err != nil {
 				return fmt.Errorf("failed to initialize configuration: %w", err)
 			}
@@ -41,10 +41,18 @@ and other cryptographic functions for payment card processing.`,
 	rootCmd.PersistentFlags().String("log-format", "", "logging format (human, json)")
 	rootCmd.PersistentFlags().String("plugin-path", "plugins", "path to plugin directory")
 
-	// Bind flags to viper.
-	_ = viper.BindPFlag("log.level", rootCmd.PersistentFlags().Lookup("log-level"))
-	_ = viper.BindPFlag("log.format", rootCmd.PersistentFlags().Lookup("log-format"))
-	_ = viper.BindPFlag("plugin.path", rootCmd.PersistentFlags().Lookup("plugin-path"))
+	// Bind persistent flags to the single shared config Viper instance.
+	if err := config.BindPFlag("log.level", rootCmd.PersistentFlags().Lookup("log-level")); err != nil {
+		return nil, fmt.Errorf("bind log-level flag: %w", err)
+	}
+
+	if err := config.BindPFlag("log.format", rootCmd.PersistentFlags().Lookup("log-format")); err != nil {
+		return nil, fmt.Errorf("bind log-format flag: %w", err)
+	}
+
+	if err := config.BindPFlag("plugin.path", rootCmd.PersistentFlags().Lookup("plugin-path")); err != nil {
+		return nil, fmt.Errorf("bind plugin-path flag: %w", err)
+	}
 
 	// Register all commands.
 	if err := RegisterCommands(rootCmd); err != nil {

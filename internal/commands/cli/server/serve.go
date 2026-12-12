@@ -16,7 +16,11 @@ import (
 	"github.com/andrei-cloud/go_hsm/pkg/common"
 	"github.com/rs/zerolog/log"
 	"github.com/spf13/cobra"
-	"github.com/spf13/viper"
+)
+
+const (
+	defaultServePort = 1500
+	pluginDirPerm    = 0o755
 )
 
 // NewServeCommand creates the serve command.
@@ -30,16 +34,13 @@ func NewServeCommand() *cobra.Command {
 
 	// Add serve command specific flags that can override config.
 	cmd.Flags().String("host", "localhost", "Server host")
-	cmd.Flags().Int("port", 1500, "Server port")
+	cmd.Flags().Int("port", defaultServePort, "Server port")
 
 	return cmd
 }
 
 // resolveServerAddr returns the host and port to serve on; explicitly set
-// CLI flags take precedence over configuration values. The flags are read
-// from the command, not viper: config.Get() is populated by the config
-// package's own viper instance, so flags bound to the global viper never
-// reached it and were silently ignored.
+// CLI flags take precedence over configuration values.
 func resolveServerAddr(cmd *cobra.Command, cfg *config.Config) (string, int, error) {
 	host, port := cfg.Server.Host, cfg.Server.Port
 
@@ -65,9 +66,7 @@ func resolveServerAddr(cmd *cobra.Command, cfg *config.Config) (string, int, err
 }
 
 // resolvePluginPath returns the plugin directory; an explicitly set
-// --plugin-path flag takes precedence over the configured path. The flag is a
-// persistent flag on the root command, bound to the global viper, which the
-// config package's own viper instance never sees.
+// --plugin-path flag takes precedence over the configured path.
 func resolvePluginPath(cmd *cobra.Command, cfg *config.Config) string {
 	if flag := cmd.Flag("plugin-path"); flag != nil && flag.Changed {
 		return flag.Value.String()
@@ -76,66 +75,52 @@ func resolvePluginPath(cmd *cobra.Command, cfg *config.Config) string {
 	return cfg.Plugin.Path
 }
 
+// resolveLogSettings returns normalized log level and format, honoring explicit
+// persistent CLI flags over the loaded configuration.
+func resolveLogSettings(cmd *cobra.Command, cfg *config.Config) (string, string) {
+	level := cfg.Log.Level
+	format := cfg.Log.Format
+
+	if flag := cmd.Flag("log-level"); flag != nil && flag.Changed {
+		level = flag.Value.String()
+	}
+
+	if flag := cmd.Flag("log-format"); flag != nil && flag.Changed {
+		format = flag.Value.String()
+	}
+
+	return strings.TrimSpace(strings.ToLower(level)), strings.TrimSpace(strings.ToLower(format))
+}
+
 func runServe(cmd *cobra.Command, _ []string) error {
-	// Get configuration.
 	cfg := config.Get()
+	logLevel, logFormat := resolveLogSettings(cmd, cfg)
+	common.InitLogger(logLevel == "debug", logFormat == "human")
 
-	// Normalize log level and format from viper/config.
-	logLevel := viper.GetString("log.level")
-	logFormat := viper.GetString("log.format")
-	logLevel = strings.TrimSpace(strings.ToLower(logLevel))
-	logFormat = strings.TrimSpace(strings.ToLower(logFormat))
-
-	// Initialize logger using config values (with CLI flags overriding config via viper).
-	common.InitLogger(
-		logLevel == "debug",
-		logFormat == "human",
-	)
-
-	// Initialize the HSM instance.
 	hsmInstance, err := hsm.NewHSM(hsm.FirmwareVersion, false)
 	if err != nil {
-		return fmt.Errorf("failed to initialize HSM instance: %v", err)
+		return fmt.Errorf("failed to initialize HSM instance: %w", err)
 	}
 
 	pluginPath := resolvePluginPath(cmd, cfg)
-
-	// Make sure plugin directory exists.
-	if err := os.MkdirAll(pluginPath, 0o755); err != nil {
-		return fmt.Errorf("failed to create plugin directory: %v", err)
+	if err := os.MkdirAll(pluginPath, pluginDirPerm); err != nil {
+		return fmt.Errorf("failed to create plugin directory: %w", err)
 	}
 
-	// Create root lifecycle context
 	ctx, cancel := context.WithCancel(cmd.Context())
 	defer cancel()
 
-	// Initialize the PluginManager with HSM instance and configuration.
-	pluginManager := plugins.NewPluginManager(
-		ctx,
-		hsmInstance,
-		plugins.WithExecutionTimeout(cfg.Plugin.ExecutionTimeout),
-		plugins.WithPoolSize(cfg.Plugin.PoolSize),
-	)
-
-	// Load plugins from the configured directory.
-	if err := pluginManager.LoadAll(pluginPath); err != nil {
-		return fmt.Errorf("failed to load plugins: %v", err)
+	pluginManager, err := loadPluginManager(ctx, hsmInstance, cfg, pluginPath)
+	if err != nil {
+		return err
 	}
 
-	log.Debug().Msg("Loaded plugins metadata:")
-	for _, cmdName := range pluginManager.ListPlugins() {
-		version, description, author := pluginManager.GetPluginMetadata(cmdName)
-		log.Debug().
-			Str("command", cmdName).
-			Str("version", version).
-			Str("description", description).
-			Str("author", author).
-			Msg("plugin details")
-	}
+	logPluginMetadata("Loaded plugins metadata:", pluginManager)
 
-	// Initialize the server with host and port; CLI flags override config.
 	host, port, err := resolveServerAddr(cmd, cfg)
 	if err != nil {
+		_ = pluginManager.Close()
+
 		return err
 	}
 
@@ -147,57 +132,25 @@ func runServe(cmd *cobra.Command, _ []string) error {
 		server.WithServerContext(ctx),
 	)
 	if err != nil {
-		return fmt.Errorf("failed to initialize server: %v", err)
+		_ = pluginManager.Close()
+
+		return fmt.Errorf("failed to initialize server: %w", err)
 	}
 
-	// Reload plugins on SIGHUP.
-	reloadChan := make(chan os.Signal, 1)
-	signal.Notify(reloadChan, syscall.SIGHUP)
-	defer signal.Stop(reloadChan)
+	stopReload := startReloadLoop(ctx, srv, hsmInstance, cfg, pluginPath)
+	defer stopReload()
 
-	go func() {
-		for range reloadChan {
-			log.Info().Msg("reloading plugins...")
+	return runServerUntilShutdown(ctx, srv)
+}
 
-			// Create new plugin manager.
-			newPM := plugins.NewPluginManager(
-				ctx,
-				hsmInstance,
-				plugins.WithExecutionTimeout(cfg.Plugin.ExecutionTimeout),
-				plugins.WithPoolSize(cfg.Plugin.PoolSize),
-			)
-			if err := newPM.LoadAll(pluginPath); err != nil {
-				log.Error().Err(err).Msg("failed to reload plugins")
-				continue
-			}
-
-			// Update server with new plugin manager.
-			srv.SetPluginManager(newPM)
-			log.Info().Msg("plugins reloaded")
-
-			// Log reloaded plugin metadata in debug mode.
-			log.Debug().Msg("Reloaded plugins metadata:")
-			for _, cmdName := range newPM.ListPlugins() {
-				version, description, author := newPM.GetPluginMetadata(cmdName)
-				log.Debug().
-					Str("command", cmdName).
-					Str("version", version).
-					Str("description", description).
-					Str("author", author).
-					Msg("plugin details")
-			}
-		}
-	}()
-
-	// Register stop signals BEFORE starting server to avoid race conditions.
+func runServerUntilShutdown(ctx context.Context, srv *server.Server) error {
 	stopChan := make(chan os.Signal, 1)
 	signal.Notify(stopChan, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(stopChan)
 
-	// Start the server. anet's Start() binds the listener and spawns the
-	// accept loop, returning as soon as the port is bound; serving continues
-	// in the background until Stop is called.
 	if err := srv.Start(); err != nil {
+		_ = srv.ClosePluginManager()
+
 		return fmt.Errorf("failed to start server: %w", err)
 	}
 
@@ -212,7 +165,87 @@ func runServe(cmd *cobra.Command, _ []string) error {
 		log.Error().Err(err).Msg("error during server shutdown")
 	}
 
-	_ = pluginManager.Close()
+	if err := srv.ClosePluginManager(); err != nil {
+		log.Error().Err(err).Msg("error closing active plugin manager")
+	}
 
 	return nil
+}
+
+func loadPluginManager(
+	ctx context.Context,
+	hsmInstance hsm.HSMInterface,
+	cfg *config.Config,
+	pluginPath string,
+) (*plugins.PluginManager, error) {
+	manager := plugins.NewPluginManager(
+		ctx,
+		hsmInstance,
+		plugins.WithExecutionTimeout(cfg.Plugin.ExecutionTimeout),
+		plugins.WithPoolSize(cfg.Plugin.PoolSize),
+	)
+
+	if err := manager.LoadAll(pluginPath); err != nil {
+		_ = manager.Close()
+
+		return nil, fmt.Errorf("failed to load plugins: %w", err)
+	}
+
+	return manager, nil
+}
+
+func startReloadLoop(
+	ctx context.Context,
+	srv *server.Server,
+	hsmInstance hsm.HSMInterface,
+	cfg *config.Config,
+	pluginPath string,
+) func() {
+	reloadChan := make(chan os.Signal, 1)
+	signal.Notify(reloadChan, syscall.SIGHUP)
+
+	done := make(chan struct{})
+
+	go func() {
+		for {
+			select {
+			case <-reloadChan:
+				log.Info().Msg("reloading plugins...")
+
+				newPM, err := loadPluginManager(ctx, hsmInstance, cfg, pluginPath)
+				if err != nil {
+					log.Error().Err(err).Msg("failed to reload plugins")
+
+					continue
+				}
+
+				srv.SetPluginManager(newPM)
+				log.Info().Msg("plugins reloaded")
+				logPluginMetadata("Reloaded plugins metadata:", newPM)
+			case <-done:
+				return
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+
+	return func() {
+		signal.Stop(reloadChan)
+		close(done)
+	}
+}
+
+func logPluginMetadata(header string, pm *plugins.PluginManager) {
+	log.Debug().Msg(header)
+
+	for _, cmdName := range pm.ListPlugins() {
+		version, description, author := pm.GetPluginMetadata(cmdName)
+		log.Debug().
+			Str("command", cmdName).
+			Str("version", version).
+			Str("description", description).
+			Str("author", author).
+			Msg("plugin details")
+	}
 }
