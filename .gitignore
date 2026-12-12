@@ -1,5 +1,6 @@
 .DS_Store
 *.wasm
+*.pdf
 go_hsm.code-workspace
 
 bin/*

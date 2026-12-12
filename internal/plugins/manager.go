@@ -21,7 +21,10 @@ import (
 )
 
 // ErrUnknownCommand is returned when no plugin is loaded for the requested command code.
-var ErrUnknownCommand = errors.New("unknown command")
+var (
+	ErrUnknownCommand      = errors.New("unknown command")
+	errPluginManagerClosed = errors.New("plugin manager is closed")
+)
 
 // PluginMetadata holds cached metadata for a loaded plugin.
 type PluginMetadata struct {
@@ -292,20 +295,24 @@ func (pm *PluginManager) ExecuteCommandWithContext(
 	cmd string,
 	input []byte,
 ) ([]byte, error) {
+	pm.mu.RLock()
 	if pm.closed.Load() {
-		return nil, errors.New("plugin manager is closed")
+		pm.mu.RUnlock()
+
+		return nil, errPluginManagerClosed
+	}
+
+	pool, ok := pm.plugins[cmd]
+	if !ok {
+		pm.mu.RUnlock()
+
+		return nil, fmt.Errorf("%w: %s", ErrUnknownCommand, cmd)
 	}
 
 	pm.inFlight.Add(1)
-	defer pm.inFlight.Done()
-
-	pm.mu.RLock()
-	pool, ok := pm.plugins[cmd]
 	pm.mu.RUnlock()
 
-	if !ok {
-		return nil, fmt.Errorf("%w: %s", ErrUnknownCommand, cmd)
-	}
+	defer pm.inFlight.Done()
 
 	execCtx := ctx
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline && pm.executionTimeout > 0 {
@@ -360,9 +367,13 @@ func (pm *PluginManager) ExecuteCommandWithContext(
 
 // Close gracefully stops accepting new requests, waits for in-flight executions, and releases all resources.
 func (pm *PluginManager) Close() error {
+	pm.mu.Lock()
 	if !pm.closed.CompareAndSwap(false, true) {
+		pm.mu.Unlock()
+
 		return nil
 	}
+	pm.mu.Unlock()
 
 	// Wait for in-flight requests to complete (with a short timeout)
 	done := make(chan struct{})

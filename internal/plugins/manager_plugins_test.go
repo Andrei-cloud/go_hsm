@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/andrei-cloud/go_hsm/internal/hsm"
@@ -126,4 +127,32 @@ func TestPluginManager_LoadBuiltPlugins(t *testing.T) {
 	assertPluginsMetadataLoaded(t, manager, commands)
 	assertSmokeCommand(t, manager, "NC", nil, "ND00", hsm.FirmwareVersion)
 	assertSmokeCommand(t, manager, "B2", []byte("0005HELLO"), "B300", "HELLO")
+}
+
+// TestPluginManager_CloseConcurrentExecute ensures Close never races with concurrent
+// ExecuteCommand calls on the inFlight WaitGroup.
+func TestPluginManager_CloseConcurrentExecute(t *testing.T) {
+	hsmInstance, err := hsm.NewHSM(hsm.FirmwareVersion, false)
+	if err != nil {
+		t.Fatalf("create HSM instance: %v", err)
+	}
+
+	const iterations = 50
+
+	for range iterations {
+		manager := NewPluginManager(context.Background(), hsmInstance)
+
+		var workers sync.WaitGroup
+		for range 8 {
+			workers.Go(func() {
+				_, _ = manager.ExecuteCommand("NC", nil)
+			})
+		}
+
+		if closeErr := manager.Close(); closeErr != nil {
+			t.Fatalf("close plugin manager: %v", closeErr)
+		}
+
+		workers.Wait()
+	}
 }
