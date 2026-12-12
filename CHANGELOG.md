@@ -6,6 +6,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- NO command (HSM status, mode 00), often sent by hosts as a keep-alive. The firmware number comes from the host through the `FirmwareVersion` import, padded or cut to its 9-character field.
+
 ## [0.4.1] - 2026-11-21
 
 ### Changed
