@@ -110,6 +110,7 @@ Implemented as WASM plugins, with more extensible via the plugin system:
 | B2 | Echo test command |
 | BU | Generate Key Check Value (KCV) |
 | CA | Translate a PIN from TPK to ZPK |
+| CC | Translate a PIN from one ZPK to another (formats 01/03/05/47) |
 | CW | Generate a Card Verification Code (CVV) |
 | CY | Verify a Card Verification Code/Value |
 | DC | Verify a Terminal PIN using the ABA PVV method |

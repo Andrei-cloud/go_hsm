@@ -186,3 +186,59 @@ func translatePinBlock(
 
 	return clearPin, out, nil
 }
+
+// pinTranslationFieldsMinLen is the shortest tail translatePinFields accepts:
+// maximum PIN length, PIN block and the two format codes.
+const pinTranslationFieldsMinLen = pinLengthFieldLen + pinBlockHexLen + pinFormatCodeLen*2
+
+// translatePinFields handles the request fields that follow the two keys in the PIN
+// translation commands (CA, CC): maximum PIN length (2N, not enforced), the source
+// PIN block (16H), the source and destination format codes (2N each) and the extra
+// data those formats need (PAN, Docutel padding). It returns the response body that
+// follows the response and error codes: PIN length (2N), destination PIN block (16H)
+// and destination format code.
+func translatePinFields(cmd string, srcKey, dstKey, data []byte) ([]byte, error) {
+	if len(data) < pinTranslationFieldsMinLen {
+		logError(cmd + ": Insufficient data for PIN block fields")
+
+		return nil, errorcodes.Err15
+	}
+
+	data = data[pinLengthFieldLen:] // skip max PIN length field
+	pinHex := string(data[:pinBlockHexLen])
+	data = data[pinBlockHexLen:]
+
+	fmtSrc := string(data[:pinFormatCodeLen])
+	fmtDst := string(data[pinFormatCodeLen : pinFormatCodeLen*2])
+	data = data[pinFormatCodeLen*2:]
+
+	srcFormat, err := pinblock.ParseThalesFormat(fmtSrc)
+	if err != nil {
+		logError(cmd + ": Invalid source format code: " + fmtSrc)
+
+		return nil, errorcodes.Err23
+	}
+
+	dstFormat, err := pinblock.ParseThalesFormat(fmtDst)
+	if err != nil {
+		logError(cmd + ": Invalid destination format code: " + fmtDst)
+
+		return nil, errorcodes.Err23
+	}
+
+	extra, err := parsePinBlockExtraData(cmd, srcFormat, dstFormat, data)
+	if err != nil {
+		return nil, err
+	}
+
+	clearPin, out, err := translatePinBlock(cmd, srcKey, dstKey, pinHex, srcFormat, dstFormat, extra)
+	if err != nil {
+		return nil, err
+	}
+
+	body := make([]byte, 0, pinLengthFieldLen+pinBlockHexLen+pinFormatCodeLen)
+	body = fmt.Appendf(body, "%02d", len(clearPin))
+	body = append(body, cryptoutils.Raw2B(out)...)
+
+	return append(body, fmtDst...), nil
+}
