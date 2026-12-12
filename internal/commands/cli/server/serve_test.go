@@ -2,11 +2,13 @@ package server
 
 import (
 	"context"
+	"errors"
 	"net"
 	"strconv"
 	"testing"
 	"time"
 
+	"github.com/andrei-cloud/anet"
 	"github.com/andrei-cloud/go_hsm/internal/config"
 	"github.com/andrei-cloud/go_hsm/internal/hsm"
 	"github.com/andrei-cloud/go_hsm/internal/plugins"
@@ -227,4 +229,179 @@ func TestStartReloadLoopStopIsIdempotent(t *testing.T) {
 	stopReload := startReloadLoop(ctx, srv, hsmInst, config.Get(), t.TempDir())
 	stopReload()
 	stopReload()
+}
+
+func TestResolveHeaderLength(t *testing.T) {
+	tests := []struct {
+		name      string
+		cfgHeader int
+		flagValue string
+		want      int
+	}{
+		{
+			name:      "uninitialized config falls back to default",
+			cfgHeader: 0,
+			flagValue: "",
+			want:      config.DefaultHeaderLength,
+		},
+		{
+			name:      "uses configured header length when flag unset",
+			cfgHeader: 12,
+			flagValue: "",
+			want:      12,
+		},
+		{
+			name:      "flag overrides configured header length",
+			cfgHeader: 12,
+			flagValue: "8",
+			want:      8,
+		},
+		{
+			name:      "explicit default flag still overrides configured value",
+			cfgHeader: 12,
+			flagValue: "4",
+			want:      4,
+		},
+	}
+
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			var cfg config.Config
+
+			cfg.Server.HeaderLength = testCase.cfgHeader
+			cmd := NewServeCommand()
+
+			if testCase.flagValue != "" {
+				if err := cmd.Flags().Set("header-length", testCase.flagValue); err != nil {
+					t.Fatalf("failed to set --header-length: %v", err)
+				}
+			}
+
+			got, err := resolveHeaderLength(cmd, &cfg)
+			if err != nil {
+				t.Fatalf("resolveHeaderLength() unexpected error: %v", err)
+			}
+
+			if got != testCase.want {
+				t.Fatalf("resolveHeaderLength() = %d, want %d", got, testCase.want)
+			}
+		})
+	}
+}
+
+func TestResolveHeaderLengthInvalid(t *testing.T) {
+	for _, invalid := range []int{0, -1, 256} {
+		t.Run("invalid flag "+strconv.Itoa(invalid), func(t *testing.T) {
+			var cfg config.Config
+
+			cfg.Server.HeaderLength = 4
+			cmd := NewServeCommand()
+
+			if err := cmd.Flags().Set("header-length", strconv.Itoa(invalid)); err != nil {
+				t.Fatalf("failed to set --header-length: %v", err)
+			}
+
+			_, err := resolveHeaderLength(cmd, &cfg)
+			if !errors.Is(err, config.ErrInvalidHeaderLength) {
+				t.Fatalf("resolveHeaderLength() error = %v, want %v", err, config.ErrInvalidHeaderLength)
+			}
+		})
+	}
+
+	for _, invalid := range []int{-1, 256} {
+		t.Run("invalid config "+strconv.Itoa(invalid), func(t *testing.T) {
+			var cfg config.Config
+
+			cfg.Server.HeaderLength = invalid
+			cmd := NewServeCommand()
+
+			_, err := resolveHeaderLength(cmd, &cfg)
+			if !errors.Is(err, config.ErrInvalidHeaderLength) {
+				t.Fatalf("resolveHeaderLength() error = %v, want %v", err, config.ErrInvalidHeaderLength)
+			}
+		})
+	}
+}
+
+func TestRunServeHeaderLengthFlagOverridesConfig(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("failed to reserve port: %v", err)
+	}
+
+	address := listener.Addr().String()
+	port := listener.Addr().(*net.TCPAddr).Port
+
+	if err := listener.Close(); err != nil {
+		t.Fatalf("failed to release port: %v", err)
+	}
+
+	cfg := config.Get()
+	origHeaderLen := cfg.Server.HeaderLength
+	cfg.Server.Host = "127.0.0.1"
+	cfg.Server.Port = port
+	cfg.Server.HeaderLength = 12
+	cfg.Plugin.Path = t.TempDir()
+	cfg.Plugin.ExecutionTimeout = 2 * time.Second
+	cfg.Plugin.PoolSize = 2
+
+	t.Cleanup(func() { cfg.Server.HeaderLength = origHeaderLen })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cmd := NewServeCommand()
+	if err := cmd.Flags().Set("header-length", "8"); err != nil {
+		t.Fatalf("failed to set --header-length flag: %v", err)
+	}
+
+	cmd.SetContext(ctx)
+
+	serveErr := make(chan error, 1)
+
+	go func() { serveErr <- runServe(cmd, nil) }()
+
+	dialWhenReady(t, address, serveErr)
+
+	conn, err := net.DialTimeout("tcp", address, 2*time.Second)
+	if err != nil {
+		t.Fatalf("failed to connect to server at %s: %v", address, err)
+	}
+	defer conn.Close()
+
+	frameCfg := anet.FrameConfig{HeaderSize: 8} //nolint:exhaustruct_v5 // default length/header encoding.
+	if err := frameCfg.Write(conn, []byte("SW000001ZZ")); err != nil {
+		t.Fatalf("failed to write request frame: %v", err)
+	}
+
+	resp, err := frameCfg.Read(conn)
+	if err != nil {
+		t.Fatalf("failed to read response frame: %v", err)
+	}
+
+	if string(resp) != "SW000001ZA68" {
+		t.Fatalf("response = %q, want %q", string(resp), "SW000001ZA68")
+	}
+
+	cancel()
+
+	waitToReturn(t, serveErr)
+}
+
+func TestRunServeInvalidHeaderLengthFailsFast(t *testing.T) {
+	for _, invalid := range []string{"0", "-1", "256"} {
+		t.Run("header-length="+invalid, func(t *testing.T) {
+			cmd := NewServeCommand()
+			if err := cmd.Flags().Set("header-length", invalid); err != nil {
+				t.Fatalf("failed to set --header-length: %v", err)
+			}
+
+			cmd.SetContext(t.Context())
+
+			err := runServe(cmd, nil)
+			if !errors.Is(err, config.ErrInvalidHeaderLength) {
+				t.Fatalf("runServe() error = %v, want %v", err, config.ErrInvalidHeaderLength)
+			}
+		})
+	}
 }

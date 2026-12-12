@@ -3,7 +3,7 @@ module github.com/andrei-cloud/go_hsm
 go 1.27.1
 
 require (
-	github.com/andrei-cloud/anet v0.3.0
+	github.com/andrei-cloud/anet v1.1.1
 	github.com/charmbracelet/bubbletea v1.3.10
 	github.com/moov-io/tr31 v1.2.0
 	github.com/rs/zerolog v1.35.1

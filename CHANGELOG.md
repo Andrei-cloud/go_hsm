@@ -8,8 +8,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Configurable HSM message header length (`1–255` bytes, default `4`) per Thales payShield 9000 v3.4 via `server.headerlength`, `GOHSM_SERVER_HEADERLENGTH`, or `go_hsm serve --header-length`, plus `server.maxmessagesize` (`GOHSM_SERVER_MAXMESSAGESIZE`, default `65535`). Message headers (ASCII, EBCDIC, or binary) are echoed verbatim by the TCP server and recorded in structured request logs via `anet/server.HeaderHandler`.
+- Optional `HEADER_LEN` and `HEADER` environment variable support in `script/prepend_length.sh` (used by `script/send_with_length.sh`).
 - CC command: translate a PIN block from one ZPK to another under the variant LMK, optionally changing its format (01, 03, 05, 47). Parsing, PIN block decode/encode and the response body are shared with CA through a new `translatePinFields` helper.
 - NO command (HSM status, mode 00), often sent by hosts as a keep-alive. The firmware number comes from the host through the `FirmwareVersion` import, padded or cut to its 9-character field.
+
+### Changed
+
+- Upgraded `github.com/andrei-cloud/anet` from `v0.3.0` to `v1.1.1` for configurable wire framing (`anet.FrameConfig`) and `anet/server.HeaderHandler`.
 
 ## [0.4.1] - 2026-11-21
 

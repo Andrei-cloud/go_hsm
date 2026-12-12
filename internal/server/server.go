@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/andrei-cloud/anet"
 	anetserver "github.com/andrei-cloud/anet/server"
 	"github.com/andrei-cloud/go_hsm/internal/config"
 	"github.com/andrei-cloud/go_hsm/internal/errorcodes"
@@ -76,15 +77,26 @@ func WithConfig(cfg *config.Config) ServerOption {
 	}
 }
 
+// WithHeaderLength sets the fixed HSM message header length in bytes (1-255),
+// overriding any value present in config.Config.
+func WithHeaderLength(length int) ServerOption {
+	return func(s *Server) {
+		s.headerLength = length
+		s.hasHeaderLength = true
+	}
+}
+
 // Server handles HSM requests over TCP by delegating to WASM plugins.
 type Server struct {
-	ctx           context.Context //nolint:containedctx // Server lifecycle context passed to plugin executions.
-	address       string
-	cfg           *config.Config
-	srv           *anetserver.Server
-	pluginManager atomic.Pointer[plugins.PluginManager]
-	requestSeq    atomic.Uint64
-	activeConns   atomic.Int32
+	ctx             context.Context //nolint:containedctx // Server lifecycle context passed to plugin executions.
+	address         string
+	cfg             *config.Config
+	headerLength    int
+	hasHeaderLength bool
+	srv             *anetserver.Server
+	pluginManager   atomic.Pointer[plugins.PluginManager]
+	requestSeq      atomic.Uint64
+	activeConns     atomic.Int32
 }
 
 // NewServer configures and returns a new Server listening on the given address using the provided PluginManager.
@@ -100,8 +112,13 @@ func NewServer(address string, pm *plugins.PluginManager, opts ...ServerOption) 
 
 	srv.pluginManager.Store(pm)
 
-	serverCfg := buildAnetServerConfig(srv.cfg)
-	handler := anetserver.HandlerFunc(srv.handle)
+	serverCfg, err := buildAnetServerConfig(srv.cfg, srv.headerLength, srv.hasHeaderLength)
+	if err != nil {
+		return nil, fmt.Errorf("server setup failed: %w", err)
+	}
+
+	srv.headerLength = serverCfg.Frame.EffectiveHeaderSize()
+	handler := anetserver.HeaderHandlerFunc(srv.handleWithHeader)
 
 	netSrv, err := anetserver.NewServer(address, handler, serverCfg)
 	if err != nil {
@@ -115,13 +132,21 @@ func NewServer(address string, pm *plugins.PluginManager, opts ...ServerOption) 
 
 // Start begins listening for connections and processing requests.
 func (s *Server) Start() error {
-	log.Info().Str("address", s.address).Msg("server started")
+	log.Info().
+		Str("address", s.address).
+		Int("header_length", s.headerLength).
+		Msg("server started")
 
 	if err := s.srv.Start(); err != nil {
 		return fmt.Errorf("start tcp server: %w", err)
 	}
 
 	return nil
+}
+
+// HeaderLength returns the effective HSM message header length in bytes.
+func (s *Server) HeaderLength() int {
+	return s.headerLength
 }
 
 // Stop gracefully shuts down the server.
@@ -201,6 +226,12 @@ func (s *Server) errorResponse(cmd string) []byte {
 
 // handle routes an incoming framed HSM request to the matching WASM plugin.
 func (s *Server) handle(conn *anetserver.ServerConn, data []byte) ([]byte, error) {
+	return s.handleWithHeader(conn, nil, data)
+}
+
+// handleWithHeader routes an incoming framed HSM request to the matching WASM plugin
+// with read-only visibility of the incoming message header for structured logging.
+func (s *Server) handleWithHeader(conn *anetserver.ServerConn, header, data []byte) ([]byte, error) {
 	s.activeConns.Add(1)
 	defer s.activeConns.Add(-1)
 
@@ -210,11 +241,15 @@ func (s *Server) handle(conn *anetserver.ServerConn, data []byte) ([]byte, error
 
 	requestID := s.nextRequestID()
 	if isLogLevelEnabled(zerolog.DebugLevel) {
-		log.Debug().
+		evt := log.Debug().
 			Str("event", "handle_start").
 			Str("client_ip", remoteAddr(conn)).
-			Str("request_id", requestID).
-			Msg("starting request handling")
+			Str("request_id", requestID)
+		if len(header) > 0 {
+			evt = evt.Str("header", common.FormatData(header))
+		}
+
+		evt.Msg("starting request handling")
 	}
 
 	cmd := string(data[:minCommandLength])
@@ -238,13 +273,22 @@ func (s *Server) handle(conn *anetserver.ServerConn, data []byte) ([]byte, error
 		logExecutionError(conn, cmd, execErr)
 	}
 
-	logRequestOutcome(conn, cmd, requestID, data, resp, execErr)
+	logRequestOutcome(conn, cmd, requestID, header, data, resp, execErr)
 
 	return resp, nil
 }
 
-func buildAnetServerConfig(cfg *config.Config) *anetserver.ServerConfig {
-	serverCfg := &anetserver.ServerConfig{
+func buildAnetServerConfig(
+	cfg *config.Config,
+	headerLength int,
+	hasHeaderLength bool,
+) (*anetserver.ServerConfig, error) {
+	headerSize, maxMsgSize, err := resolveFrameSettings(cfg, headerLength, hasHeaderLength)
+	if err != nil {
+		return nil, err
+	}
+
+	serverCfg := &anetserver.ServerConfig{ //nolint:exhaustruct_v5 // optional tuning fields use anet defaults.
 		MaxConns:              defaultServerMaxConns,
 		MaxConcurrentHandlers: defaultServerMaxConcurrentHandlers,
 		ReadTimeout:           defaultServerReadTimeout,
@@ -253,10 +297,14 @@ func buildAnetServerConfig(cfg *config.Config) *anetserver.ServerConfig {
 		KeepAliveInterval:     defaultServerKeepAliveInterval,
 		ShutdownTimeout:       defaultServerShutdownTimeout,
 		Logger:                logAdapter{},
+		Frame: anet.FrameConfig{ //nolint:exhaustruct_v5 // Broker-only and default encoding fields remain zero.
+			HeaderSize:     headerSize,
+			MaxMessageSize: maxMsgSize,
+		},
 	}
 
 	if cfg == nil {
-		return serverCfg
+		return serverCfg, nil
 	}
 
 	applyPositiveInt(&serverCfg.MaxConns, cfg.Server.MaxConns)
@@ -267,7 +315,43 @@ func buildAnetServerConfig(cfg *config.Config) *anetserver.ServerConfig {
 	applyPositiveDuration(&serverCfg.KeepAliveInterval, cfg.Server.KeepAliveInterval)
 	applyPositiveDuration(&serverCfg.ShutdownTimeout, cfg.Server.ShutdownTimeout)
 
-	return serverCfg
+	return serverCfg, nil
+}
+
+func resolveFrameSettings(cfg *config.Config, headerLength int, hasHeaderLength bool) (int, int, error) {
+	var headerSize int
+
+	switch {
+	case hasHeaderLength:
+		if err := config.ValidateHeaderLength(headerLength); err != nil {
+			return 0, 0, fmt.Errorf("frame config: %w", err)
+		}
+
+		headerSize = headerLength
+	case cfg != nil && cfg.Server.HeaderLength != 0:
+		if err := config.ValidateHeaderLength(cfg.Server.HeaderLength); err != nil {
+			return 0, 0, fmt.Errorf("frame config: %w", err)
+		}
+
+		headerSize = cfg.Server.HeaderLength
+	}
+
+	effectiveHeader := headerSize
+	if effectiveHeader == 0 {
+		effectiveHeader = config.DefaultHeaderLength
+	}
+
+	var maxMsgSize int
+
+	if cfg != nil && cfg.Server.MaxMessageSize != 0 {
+		if err := config.ValidateMaxMessageSize(cfg.Server.MaxMessageSize, effectiveHeader); err != nil {
+			return 0, 0, fmt.Errorf("frame config: %w", err)
+		}
+
+		maxMsgSize = cfg.Server.MaxMessageSize
+	}
+
+	return headerSize, maxMsgSize, nil
 }
 
 func applyPositiveInt(dst *int, val int) {
@@ -321,7 +405,7 @@ func logExecutionError(conn *anetserver.ServerConn, cmd string, execErr error) {
 func logRequestOutcome(
 	conn *anetserver.ServerConn,
 	cmd, requestID string,
-	req, resp []byte,
+	header, req, resp []byte,
 	execErr error,
 ) {
 	if execErr == nil && !isLogLevelEnabled(zerolog.InfoLevel) {
@@ -331,6 +415,11 @@ func logRequestOutcome(
 	client := remoteAddr(conn)
 	reqStr := common.FormatData(req)
 	respStr := common.FormatData(resp)
+	addHeader := func(evt *zerolog.Event) {
+		if len(header) > 0 {
+			evt.Str("header", common.FormatData(header))
+		}
+	}
 
 	if execErr != nil {
 		log.Error().
@@ -338,6 +427,7 @@ func logRequestOutcome(
 			Str("client_ip", client).
 			Str("command", cmd).
 			Str("request_id", requestID).
+			Func(addHeader).
 			Str("request", reqStr).
 			Str("response", respStr).
 			Err(execErr).
@@ -351,6 +441,7 @@ func logRequestOutcome(
 		Str("client_ip", client).
 		Str("command", cmd).
 		Str("request_id", requestID).
+		Func(addHeader).
 		Str("request", reqStr).
 		Str("response", respStr).
 		Msg("command processed")

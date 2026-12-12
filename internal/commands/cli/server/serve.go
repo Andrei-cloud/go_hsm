@@ -36,6 +36,7 @@ func NewServeCommand() *cobra.Command {
 	// Add serve command specific flags that can override config.
 	cmd.Flags().String("host", "localhost", "Server host")
 	cmd.Flags().Int("port", defaultServePort, "Server port")
+	cmd.Flags().Int("header-length", config.DefaultHeaderLength, "HSM message header length in bytes (1-255)")
 
 	return cmd
 }
@@ -64,6 +65,34 @@ func resolveServerAddr(cmd *cobra.Command, cfg *config.Config) (string, int, err
 	}
 
 	return host, port, nil
+}
+
+// resolveHeaderLength returns the configured HSM message header length in bytes;
+// an explicitly set --header-length flag takes precedence over configuration values.
+func resolveHeaderLength(cmd *cobra.Command, cfg *config.Config) (int, error) {
+	if cmd.Flags().Changed("header-length") {
+		flagHeaderLength, err := cmd.Flags().GetInt("header-length")
+		if err != nil {
+			return 0, fmt.Errorf("invalid --header-length flag: %w", err)
+		}
+
+		if err := config.ValidateHeaderLength(flagHeaderLength); err != nil {
+			return 0, fmt.Errorf("invalid --header-length flag: %w", err)
+		}
+
+		return flagHeaderLength, nil
+	}
+
+	headerLength := cfg.Server.HeaderLength
+	if headerLength == 0 {
+		headerLength = config.DefaultHeaderLength
+	}
+
+	if err := config.ValidateHeaderLength(headerLength); err != nil {
+		return 0, fmt.Errorf("invalid configured header length: %w", err)
+	}
+
+	return headerLength, nil
 }
 
 // resolvePluginPath returns the plugin directory; an explicitly set
@@ -98,6 +127,16 @@ func runServe(cmd *cobra.Command, _ []string) error {
 	logLevel, logFormat := resolveLogSettings(cmd, cfg)
 	common.InitLogger(logLevel == "debug", logFormat == "human")
 
+	host, port, err := resolveServerAddr(cmd, cfg)
+	if err != nil {
+		return err
+	}
+
+	headerLength, err := resolveHeaderLength(cmd, cfg)
+	if err != nil {
+		return err
+	}
+
 	hsmInstance, err := hsm.NewHSM(hsm.FirmwareVersion, false)
 	if err != nil {
 		return fmt.Errorf("failed to initialize HSM instance: %w", err)
@@ -118,18 +157,12 @@ func runServe(cmd *cobra.Command, _ []string) error {
 
 	logPluginMetadata("Loaded plugins metadata:", pluginManager)
 
-	host, port, err := resolveServerAddr(cmd, cfg)
-	if err != nil {
-		_ = pluginManager.Close()
-
-		return err
-	}
-
 	serverAddr := fmt.Sprintf("%s:%d", host, port)
 	srv, err := server.NewServer(
 		serverAddr,
 		pluginManager,
 		server.WithConfig(cfg),
+		server.WithHeaderLength(headerLength),
 		server.WithServerContext(ctx),
 	)
 	if err != nil {
