@@ -9,6 +9,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 
 - CC command: translate a PIN block from one ZPK to another under the variant LMK, optionally changing its format (01, 03, 05, 47). Parsing, PIN block decode/encode and the response body are shared with CA through a new `translatePinFields` helper.
+- NO command (HSM status, mode 00), often sent by hosts as a keep-alive. The firmware number comes from the host through the `FirmwareVersion` import, padded or cut to its 9-character field.
 
 ## [0.4.1] - 2026-11-21
 
