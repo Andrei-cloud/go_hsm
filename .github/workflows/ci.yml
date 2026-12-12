@@ -34,6 +34,7 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version: ${{ env.GO_VERSION }}
+          check-latest: true
           cache: true
 
       - name: Verify Go modules
@@ -75,6 +76,7 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version: ${{ env.GO_VERSION }}
+          check-latest: true
           cache: true
 
       - name: Run golangci-lint on new and modified code
@@ -125,6 +127,7 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version: ${{ env.GO_VERSION }}
+          check-latest: true
           cache: true
 
       - name: Verify plugin scaffold guardrails
@@ -175,6 +178,14 @@ jobs:
       - name: Verify TinyGo toolchain
         run: tinygo version
 
+      - name: Cache TinyGo build cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/tinygo
+          key: tinygo-${{ runner.os }}-${{ env.TINYGO_VERSION }}-${{ env.GO_VERSION }}-${{ hashFiles('go.sum') }}
+          restore-keys: |
+            tinygo-${{ runner.os }}-${{ env.TINYGO_VERSION }}-${{ env.GO_VERSION }}-
+
       - name: Build all WASM plugins
         shell: bash
         run: |
@@ -214,6 +225,7 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version: ${{ env.GO_VERSION }}
+          check-latest: true
           cache: true
 
       - name: Run govulncheck
