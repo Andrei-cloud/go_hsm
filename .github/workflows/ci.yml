@@ -1,0 +1,232 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  GO_VERSION: "1.27.x"
+  GOLANGCI_LINT_VERSION: "v2.16.0"
+  TINYGO_VERSION: "0.45.0"
+  TINYGO_TARBALL_SHA256: "a8557e525b8b125b02ca52b6ece5ec3bd9bda8e6d9a04321a3b3a9c5c82bc8a8"
+  GOVULNCHECK_VERSION: "v1.11.0"
+
+jobs:
+  build-and-test:
+    name: Build, Vet & Test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          check-latest: true
+          cache: true
+
+      - name: Verify Go modules
+        run: go mod verify
+
+      - name: Build all host packages and binaries
+        run: |
+          go build ./...
+          CGO_ENABLED=0 go build -o bin/go_hsm ./cmd/go_hsm
+          go build -o bin/plugingen ./cmd/plugingen
+
+      - name: Run go vet
+        run: |
+          go vet ./cmd/... ./internal/... \
+            ./pkg/common/... \
+            ./pkg/crypto/... \
+            ./pkg/cryptoutils/... \
+            ./pkg/keyblocklmk/... \
+            ./pkg/pinblock/... \
+            ./pkg/variantlmk/...
+          go vet -unsafeptr=false ./pkg/hsmplugin/...
+
+      - name: Run tests with race detector
+        run: go test -race -count=1 ./...
+
+  lint:
+    name: Lint & Format
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          check-latest: true
+          cache: true
+
+      - name: Run golangci-lint on new and modified code
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: ${{ env.GOLANGCI_LINT_VERSION }}
+          verify: true
+          only-new-issues: true
+
+      - name: Check formatting on changed Go files
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            base="$PR_BASE_SHA"
+          elif [ -n "$PUSH_BEFORE_SHA" ] && [ "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
+            base="$PUSH_BEFORE_SHA"
+          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            base="HEAD~1"
+          else
+            echo "No base commit available for formatting diff; skipping."
+            exit 0
+          fi
+
+          mapfile -t changed_go < <(git diff --name-only --diff-filter=ACMR "$base" HEAD -- '*.go')
+          if [ "${#changed_go[@]}" -eq 0 ]; then
+            echo "No Go files added or modified."
+            exit 0
+          fi
+
+          echo "Checking formatting for ${#changed_go[@]} changed Go file(s):"
+          printf '  %s\n' "${changed_go[@]}"
+          golangci-lint fmt --diff "${changed_go[@]}"
+
+  plugins:
+    name: Build & Smoke-Test WASM Plugins
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          check-latest: true
+          cache: true
+
+      - name: Verify plugin scaffold guardrails
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          shopt -s nullglob
+          scaffolds=(internal/commands/plugins/*/gen.go)
+          if [ "${#scaffolds[@]}" -eq 0 ]; then
+            echo "No plugin scaffolds found under internal/commands/plugins/*/gen.go" >&2
+            exit 1
+          fi
+
+          for f in "${scaffolds[@]}"; do
+            if ! grep -qx '//go:build tinygo.wasm' "$f"; then
+              echo "Missing '//go:build tinygo.wasm' build tag in $f" >&2
+              exit 1
+            fi
+            if ! grep -q '^//go:generate plugingen ' "$f"; then
+              echo "Missing '//go:generate plugingen' directive in $f" >&2
+              exit 1
+            fi
+          done
+
+          leftover=(internal/commands/plugins/*/main.go)
+          if [ "${#leftover[@]}" -gt 0 ]; then
+            echo "Generated plugin main.go files must not be committed: ${leftover[*]}" >&2
+            exit 1
+          fi
+
+          echo "Verified ${#scaffolds[@]} plugin scaffolds."
+
+      - name: Install TinyGo ${{ env.TINYGO_VERSION }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          archive="$RUNNER_TEMP/tinygo${TINYGO_VERSION}.linux-amd64.tar.gz"
+          curl -fsSL \
+            "https://github.com/tinygo-org/tinygo/releases/download/v${TINYGO_VERSION}/tinygo${TINYGO_VERSION}.linux-amd64.tar.gz" \
+            -o "$archive"
+          echo "${TINYGO_TARBALL_SHA256}  ${archive}" | sha256sum -c -
+          tar -C "$RUNNER_TEMP" -xzf "$archive"
+          rm -f "$archive"
+          echo "$RUNNER_TEMP/tinygo/bin" >> "$GITHUB_PATH"
+
+      - name: Verify TinyGo toolchain
+        run: tinygo version
+
+      - name: Cache TinyGo build cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/tinygo
+          key: tinygo-${{ runner.os }}-${{ env.TINYGO_VERSION }}-${{ env.GO_VERSION }}-${{ hashFiles('go.sum') }}
+          restore-keys: |
+            tinygo-${{ runner.os }}-${{ env.TINYGO_VERSION }}-${{ env.GO_VERSION }}-
+
+      - name: Build all WASM plugins
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          make plugins
+
+          for d in internal/commands/plugins/*; do
+            if [ -d "$d" ]; then
+              code="$(basename "$d")"
+              if [ ! -s "plugins/${code}.wasm" ]; then
+                echo "Expected non-empty plugins/${code}.wasm" >&2
+                exit 1
+              fi
+            fi
+          done
+
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "Working tree dirty after 'make plugins' (leftover generated files?):" >&2
+            git status --short >&2
+            exit 1
+          fi
+
+      - name: Smoke-test all compiled WASM plugins under wazero
+        env:
+          GO_HSM_REQUIRE_PLUGINS: "1"
+        run: go test -race -count=1 -v -run '^TestPluginManager_LoadBuiltPlugins$' ./internal/plugins/...
+
+  security:
+    name: Vulnerability Scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          check-latest: true
+          cache: true
+
+      - name: Run govulncheck
+        run: go run "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}" ./...

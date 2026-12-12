@@ -2,7 +2,6 @@
 *.wasm
 go_hsm.code-workspace
 
-*github/*
 bin/*
 
 *.json
