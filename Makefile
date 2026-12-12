@@ -7,51 +7,55 @@ PLUGIN_GEN := plugingen
 help: ## Display this help screen.
 	@awk 'BEGIN {FS = ":.*##"; printf "\nUsage:\n  make \033[36m<target>\033[0m\n"} /^[a-zA-Z_-]+:.*?##/ { printf "  \033[36m%-15s\033[0m %s\n", $$1, $$2 } ' $(MAKEFILE_LIST)
 
-bin/plugingen:
+bin/plugingen: cmd/plugingen/main.go
 	@echo "Building plugin generator..."
 	@mkdir -p bin
 	@go build -o bin/plugingen ./cmd/plugingen
 
-gen: ## Generate new plugin code
+gen: bin/plugingen ## Generate new plugin code
 	@echo "Generating new plugin code..."
-	@for f in internal/commands/plugins/*/gen.go; do go generate "$$f"; done
+	@set -eu; \
+	export PATH="$(CURDIR)/bin:$$PATH"; \
+	for f in internal/commands/plugins/*/gen.go; do \
+		go generate "$$f"; \
+	done
 
-plugins: ## Build WASM plugins
+plugins: bin/plugingen ## Build WASM plugins
 	@echo "Building WASM plugins with TinyGo..."
 	@mkdir -p $(WASM_OUT_DIR)
-	@if [ -n "$(CMD)" ]; then \
-		name=$(CMD); \
-		rm -f $(WASM_OUT_DIR)/$$name.wasm; \
+	@set -eu; \
+	export PATH="$(CURDIR)/bin:$$PATH"; \
+	if [ -n "$(CMD)" ]; then \
+		name="$(CMD)"; \
+		rm -f "$(WASM_OUT_DIR)/$$name.wasm"; \
 		echo "Generating plugin code for $$name..."; \
 		go generate "./internal/commands/plugins/$$name/gen.go"; \
 		echo "  - $$name.wasm"; \
-		if [ -f "./internal/commands/plugins/$$name/main.go" ]; then \
-			if tinygo build -o "$(WASM_OUT_DIR)/$$name.wasm" \
-				-target=wasi -buildmode=c-shared -scheduler=none -opt=z -no-debug \
-				"./internal/commands/plugins/$$name/main.go"; then \
-				rm "./internal/commands/plugins/$$name/main.go"; \
-				echo "    Cleaned up generated code"; \
-			fi; \
-		else \
-			echo "    Skipping - no main.go"; \
+		if [ ! -f "./internal/commands/plugins/$$name/main.go" ]; then \
+			echo "    Error: missing generated main.go for $$name" >&2; \
+			exit 1; \
 		fi; \
+		tinygo build -o "$(WASM_OUT_DIR)/$$name.wasm" \
+			-target=wasi -buildmode=c-shared -scheduler=none -opt=z -no-debug \
+			"./internal/commands/plugins/$$name/main.go"; \
+		rm -f "./internal/commands/plugins/$$name/main.go"; \
+		echo "    Cleaned up generated code"; \
 	else \
 		rm -f $(WASM_OUT_DIR)/*.wasm; \
 		$(MAKE) gen; \
 		for d in internal/commands/plugins/*; do \
-			if [ -d $$d ]; then \
+			if [ -d "$$d" ]; then \
 				name=$$(basename "$$d"); \
 				echo "  - $$name.wasm"; \
-				if [ -f "./internal/commands/plugins/$$name/main.go" ]; then \
-					if tinygo build -o "$(WASM_OUT_DIR)/$$name.wasm" \
-						-target=wasi -buildmode=c-shared -scheduler=none -opt=z -no-debug \
-						"./internal/commands/plugins/$$name/main.go"; then \
-						rm "./internal/commands/plugins/$$name/main.go"; \
-						echo "    Cleaned up generated code"; \
-					fi; \
-				else \
-					echo "    Skipping - no main.go"; \
+				if [ ! -f "./internal/commands/plugins/$$name/main.go" ]; then \
+					echo "    Error: missing generated main.go for $$name" >&2; \
+					exit 1; \
 				fi; \
+				tinygo build -o "$(WASM_OUT_DIR)/$$name.wasm" \
+					-target=wasi -buildmode=c-shared -scheduler=none -opt=z -no-debug \
+					"./internal/commands/plugins/$$name/main.go"; \
+				rm -f "./internal/commands/plugins/$$name/main.go"; \
+				echo "    Cleaned up generated code"; \
 			fi; \
 		done; \
 	fi
