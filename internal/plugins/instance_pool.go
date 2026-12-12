@@ -16,21 +16,6 @@ var (
 	ErrPoolTimeout = errors.New("timed out waiting for available plugin instance")
 )
 
-// PluginInstancePoolInterface defines the interface for managing plugin instance pools.
-type PluginInstancePoolInterface interface {
-	// Get returns an instance from the pool, creating a new one if needed.
-	Get() (*PluginInstance, error)
-
-	// GetWithContext returns an instance from the pool, respecting context cancellation and timeout.
-	GetWithContext(ctx context.Context) (*PluginInstance, error)
-
-	// Put returns an instance to the pool or closes it if the pool is full/closed.
-	Put(inst *PluginInstance)
-
-	// Close drains and closes all idle instances in the pool.
-	Close() error
-}
-
 // PluginInstancePool manages a bounded pool of WASM module instances for a plugin.
 type PluginInstancePool struct {
 	pool       chan *PluginInstance
@@ -101,16 +86,22 @@ func (p *PluginInstancePool) GetWithContext(ctx context.Context) (*PluginInstanc
 	}
 }
 
-// Put returns an instance to the pool. If the pool is closed or channel is full,
-// the instance is closed immediately to prevent WASM memory leaks.
+// Put returns an instance to the pool using context.Background.
 func (p *PluginInstancePool) Put(inst *PluginInstance) {
+	p.PutWithContext(context.Background(), inst)
+}
+
+// PutWithContext returns an instance to the pool. If the pool is closed or channel is full,
+// the instance is closed immediately with ctx to prevent WASM memory leaks.
+func (p *PluginInstancePool) PutWithContext(ctx context.Context, inst *PluginInstance) {
 	if inst == nil {
 		return
 	}
 
 	if p.closed.Load() {
-		p.closeInstance(inst)
+		p.closeInstance(ctx, inst)
 		atomic.AddInt32(&p.totalCount, -1)
+
 		return
 	}
 
@@ -119,13 +110,18 @@ func (p *PluginInstancePool) Put(inst *PluginInstance) {
 		// Successfully returned to pool
 	default:
 		// Pool channel full or unexpected excess instance: close it cleanly
-		p.closeInstance(inst)
+		p.closeInstance(ctx, inst)
 		atomic.AddInt32(&p.totalCount, -1)
 	}
 }
 
-// Close closes the pool and all idle WASM module instances.
+// Close closes the pool and all idle WASM module instances using context.Background.
 func (p *PluginInstancePool) Close() error {
+	return p.CloseWithContext(context.Background())
+}
+
+// CloseWithContext closes the pool and all idle WASM module instances using ctx.
+func (p *PluginInstancePool) CloseWithContext(ctx context.Context) error {
 	if !p.closed.CompareAndSwap(false, true) {
 		return nil
 	}
@@ -136,7 +132,7 @@ func (p *PluginInstancePool) Close() error {
 	close(p.pool)
 	for inst := range p.pool {
 		if inst != nil {
-			p.closeInstance(inst)
+			p.closeInstance(ctx, inst)
 			atomic.AddInt32(&p.totalCount, -1)
 		}
 	}
@@ -144,8 +140,8 @@ func (p *PluginInstancePool) Close() error {
 	return nil
 }
 
-func (p *PluginInstancePool) closeInstance(inst *PluginInstance) {
+func (p *PluginInstancePool) closeInstance(ctx context.Context, inst *PluginInstance) {
 	if inst != nil && inst.Module != nil {
-		_ = inst.Module.Close(context.Background())
+		_ = inst.Module.Close(ctx)
 	}
 }

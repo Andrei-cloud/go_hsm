@@ -2,70 +2,99 @@ package logic
 
 import (
 	"encoding/hex"
+	"errors"
 	"testing"
 
 	"github.com/andrei-cloud/go_hsm/internal/errorcodes"
 )
 
 func TestExecuteNC(t *testing.T) {
-	t.Parallel()
+	if err := SetupTestLMKProvider(); err != nil {
+		t.Fatalf("failed to setup test LMK provider: %v", err)
+	}
 
-	// --- Test Cases. ---
 	testCases := []struct {
-		name             string
-		input            []byte
-		expectedResponse string
-		expectedError    error
+		name            string
+		input           []byte
+		firmwareVersion func() (string, error)
+		wantVersion     string
+		wantErr         error
 	}{
 		{
-			name:             "Short Input",
-			input:            []byte{1, 2, 3},
-			expectedResponse: "",
-			expectedError:    errorcodes.Err15, // Assuming short input is an error.
+			name:            "unexpected input payload",
+			input:           []byte{1, 2, 3},
+			firmwareVersion: nil,
+			wantVersion:     "",
+			wantErr:         errorcodes.Err15,
 		},
 		{
-			name: "Successful",
-			input: []byte(
-				"0007-E000",
-			), // 9 bytes long.
-			expectedResponse: "ND00" + "0102030405060708090a0b0c0d0e0f10" + "0007-E000", // Placeholder KCV.
-			expectedError:    nil,
+			name:            "successful diagnostics with empty payload",
+			input:           nil,
+			firmwareVersion: nil,
+			wantVersion:     testFirmwareVersion,
+			wantErr:         nil,
+		},
+		{
+			name:            "successful diagnostics with empty slice",
+			input:           []byte{},
+			firmwareVersion: nil,
+			wantVersion:     testFirmwareVersion,
+			wantErr:         nil,
+		},
+		{
+			name:  "host firmware version failure",
+			input: nil,
+			firmwareVersion: func() (string, error) {
+				return "", errors.New("host unavailable")
+			},
+			wantVersion: "",
+			wantErr:     errorcodes.Err68,
+		},
+		{
+			name:  "empty firmware version",
+			input: nil,
+			firmwareVersion: func() (string, error) {
+				return "", nil
+			},
+			wantVersion: "",
+			wantErr:     errorcodes.Err68,
 		},
 	}
 
-	// --- Run Tests. ---
 	for _, tc := range testCases {
-		tc := tc // Capture range variable.
 		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-
-			resp, err := ExecuteNC(tc.input)
-
-			if err != tc.expectedError {
-				t.Errorf("expected error %v, got %v", tc.expectedError, err)
+			if tc.firmwareVersion != nil {
+				orig := GetLMKProvider()
+				custom := orig
+				custom.FirmwareVersion = tc.firmwareVersion
+				SetLMKProvider(custom)
+				t.Cleanup(func() { SetLMKProvider(orig) })
 			}
 
-			// Specific checks for successful case
-			if tc.expectedError == nil {
-				// Response format: ND00 + KCV(16 hex chars) + firmware version
-				expectedLen := 4 + 16 + len(tc.input)
-				if len(resp) != expectedLen {
-					t.Errorf("expected response length %d, got %d", expectedLen, len(resp))
-				}
-				if string(resp[:4]) != "ND00" {
-					t.Errorf("expected ND00 prefix, got %s", string(resp[:4]))
-				}
-				kcv := resp[4:20]
-				if _, hexErr := hex.DecodeString(string(kcv)); hexErr != nil {
-					t.Errorf("invalid KCV hex format: %v", hexErr)
-				}
-				if string(resp[20:]) != string(tc.input) {
-					t.Errorf(
-						"expected firmware version %s, got %s",
-						string(tc.input),
-						string(resp[20:]),
-					)
-				}
+			resp, err := ExecuteNC(tc.input)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("error = %v, want %v", err, tc.wantErr)
+			}
+
+			if tc.wantErr != nil {
+				return
+			}
+
+			wantLen := ncResponseHeaderLen + ncKCVHexLen + len(tc.wantVersion)
+			if len(resp) != wantLen {
+				t.Fatalf("response length = %d, want %d (%q)", len(resp), wantLen, string(resp))
+			}
+
+			if string(resp[:4]) != "ND00" {
+				t.Errorf("prefix = %q, want ND00", string(resp[:4]))
+			}
+
+			if _, hexErr := hex.DecodeString(string(resp[4:20])); hexErr != nil {
+				t.Errorf("invalid KCV hex %q: %v", string(resp[4:20]), hexErr)
+			}
+
+			if got := string(resp[20:]); got != tc.wantVersion {
+				t.Errorf("firmware version = %q, want %q", got, tc.wantVersion)
 			}
 		})
 	}

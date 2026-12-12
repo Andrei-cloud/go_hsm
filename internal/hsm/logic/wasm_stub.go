@@ -22,3 +22,5 @@ func wasmLogError(_ string) {}
 func wasmLogDebug(_ string) {}
 
 func wasmRandomKey(_ uint32) uint64 { return 0 }
+
+func wasmFirmwareVersion() uint64 { return 0 }

@@ -14,10 +14,14 @@ import (
 
 	"github.com/andrei-cloud/go_hsm/internal/hsm"
 	"github.com/andrei-cloud/go_hsm/pkg/hsmplugin"
+	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 	"github.com/tetratelabs/wazero"
 	"github.com/tetratelabs/wazero/imports/wasi_snapshot_preview1"
 )
+
+// ErrUnknownCommand is returned when no plugin is loaded for the requested command code.
+var ErrUnknownCommand = errors.New("unknown command")
 
 // PluginMetadata holds cached metadata for a loaded plugin.
 type PluginMetadata struct {
@@ -30,11 +34,10 @@ type PluginMetadata struct {
 type PluginManager struct {
 	ctx              context.Context //nolint:containedctx // Context is used for plugin lifecycle.
 	runtime          wazero.Runtime
-	plugins          map[string]PluginInstancePoolInterface
+	plugins          map[string]*PluginInstancePool
 	metadata         map[string]PluginMetadata
 	hsm              hsm.HSMInterface
-	hostFuncs        HostFunctionsInterface
-	bufferPool       *hsmplugin.BufferPool
+	hostFuncs        *HostFunctions
 	executionTimeout time.Duration
 	poolSize         int
 	inFlight         sync.WaitGroup
@@ -71,10 +74,9 @@ func NewPluginManager(
 ) *PluginManager {
 	pm := &PluginManager{
 		ctx:              ctx,
-		plugins:          make(map[string]PluginInstancePoolInterface),
+		plugins:          make(map[string]*PluginInstancePool),
 		metadata:         make(map[string]PluginMetadata),
 		hsm:              hsmInstance,
-		bufferPool:       hsmplugin.NewBufferPool(),
 		executionTimeout: 2 * time.Second,
 		poolSize:         10,
 	}
@@ -110,7 +112,7 @@ func (pm *PluginManager) LoadAll(dir string) error {
 		return fmt.Errorf("failed to register host functions: %w", err)
 	}
 
-	newPlugins := make(map[string]PluginInstancePoolInterface)
+	newPlugins := make(map[string]*PluginInstancePool)
 	newMetadata := make(map[string]PluginMetadata)
 
 	for _, f := range files {
@@ -166,7 +168,9 @@ func (pm *PluginManager) LoadAll(dir string) error {
 		inst, err := factory()
 		if err != nil {
 			log.Debug().Err(err).Str("file", f.Name()).Msg("failed to instantiate plugin module")
-			_ = pool.Close()
+
+			_ = pool.CloseWithContext(pm.ctx)
+
 			continue
 		}
 
@@ -178,7 +182,7 @@ func (pm *PluginManager) LoadAll(dir string) error {
 			Author:      author,
 		}
 
-		pool.Put(inst)
+		pool.PutWithContext(pm.ctx, inst)
 
 		if version == "N/A" || description == "N/A" || author == "N/A" {
 			log.Warn().
@@ -205,7 +209,7 @@ func (pm *PluginManager) LoadAll(dir string) error {
 		go func() {
 			time.Sleep(100 * time.Millisecond)
 			for _, p := range oldPlugins {
-				_ = p.Close()
+				_ = p.CloseWithContext(pm.ctx)
 			}
 			if err := oldRt.Close(pm.ctx); err != nil {
 				log.Error().Err(err).Msg("failed to close previous runtime")
@@ -300,7 +304,7 @@ func (pm *PluginManager) ExecuteCommandWithContext(
 	pm.mu.RUnlock()
 
 	if !ok {
-		return nil, fmt.Errorf("unknown command: %s", cmd)
+		return nil, fmt.Errorf("%w: %s", ErrUnknownCommand, cmd)
 	}
 
 	execCtx := ctx
@@ -321,17 +325,11 @@ func (pm *PluginManager) ExecuteCommandWithContext(
 		return nil, fmt.Errorf("failed to allocate memory: %w", err)
 	}
 
-	if log.Debug().Enabled() {
-		requestID := ""
-		if val := ctx.Value("request_id"); val != nil {
-			if rid, ok := val.(string); ok {
-				requestID = rid
-			}
-		}
+	if zerolog.GlobalLevel() <= zerolog.DebugLevel && log.Logger.GetLevel() <= zerolog.DebugLevel {
 		log.Debug().
 			Str("event", "plugin_execution").
 			Str("command", cmd).
-			Str("request_id", requestID).
+			Str("request_id", RequestIDFromContext(ctx)).
 			Int("input_size", len(input)).
 			Hex("input", input).
 			Msg("executing plugin")
@@ -347,17 +345,11 @@ func (pm *PluginManager) ExecuteCommandWithContext(
 		return nil, fmt.Errorf("failed to read response: %w", err)
 	}
 
-	if log.Debug().Enabled() {
-		requestID := ""
-		if val := ctx.Value("request_id"); val != nil {
-			if rid, ok := val.(string); ok {
-				requestID = rid
-			}
-		}
+	if zerolog.GlobalLevel() <= zerolog.DebugLevel && log.Logger.GetLevel() <= zerolog.DebugLevel {
 		log.Debug().
 			Str("event", "plugin_response").
 			Str("command", cmd).
-			Str("request_id", requestID).
+			Str("request_id", RequestIDFromContext(ctx)).
 			Int("output_size", len(result)).
 			Hex("output", result).
 			Msg("plugin execution complete")
@@ -390,7 +382,7 @@ func (pm *PluginManager) Close() error {
 
 	for _, pool := range pm.plugins {
 		if pool != nil {
-			_ = pool.Close()
+			_ = pool.CloseWithContext(pm.ctx)
 		}
 	}
 	pm.plugins = nil
@@ -403,9 +395,6 @@ func (pm *PluginManager) Close() error {
 		}
 		pm.runtime = nil
 	}
-
-	// Clean up buffer pool
-	pm.CleanupPooledBuffers()
 
 	return nil
 }
@@ -426,11 +415,4 @@ func (pm *PluginManager) ListPlugins() []string {
 // HSM returns the HSM instance.
 func (pm *PluginManager) HSM() hsm.HSMInterface {
 	return pm.hsm
-}
-
-// CleanupPooledBuffers releases the current buffer pool and creates a new one.
-func (pm *PluginManager) CleanupPooledBuffers() {
-	pm.bufferPool = hsmplugin.NewBufferPool()
-	pm.bufferPool.Prewarm(10)
-	log.Debug().Msg("buffer pool recreated and prewarmed")
 }

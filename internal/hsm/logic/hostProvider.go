@@ -9,6 +9,11 @@ import (
 	"github.com/andrei-cloud/go_hsm/pkg/hsmplugin"
 )
 
+var (
+	errFirmwareVersionUnavailable = errors.New("failed to get firmware version")
+	errEmptyFirmwareVersion       = errors.New("empty firmware version")
+)
+
 func randomKey(length int) ([]byte, error) {
 	buf := wasmRandomKey(uint32(length))
 	if buf == 0 {
@@ -22,6 +27,21 @@ func randomKey(length int) ([]byte, error) {
 	}
 
 	return key, nil
+}
+
+// firmwareVersion queries the host for the HSM firmware version string.
+func firmwareVersion() (string, error) {
+	buf := wasmFirmwareVersion()
+	if buf == 0 {
+		return "", errFirmwareVersionUnavailable
+	}
+
+	raw := hsmplugin.Buffer(buf).ToBytes()
+	if len(raw) == 0 {
+		return "", errEmptyFirmwareVersion
+	}
+
+	return string(append([]byte(nil), raw...)), nil
 }
 
 // encryptUnderLMK calls the host export to encrypt data under LMK.

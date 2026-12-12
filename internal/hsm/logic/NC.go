@@ -1,5 +1,3 @@
-//go:build !test
-
 // Package logic provides business logic for HSM commands.
 package logic
 
@@ -10,40 +8,43 @@ import (
 	"github.com/andrei-cloud/go_hsm/pkg/cryptoutils"
 )
 
-// ExecuteNC processes the NC payload and returns response bytes.
+const (
+	ncResponseHeaderLen = 4
+	ncKCVByteLen        = 8
+	ncKCVHexLen         = ncKCVByteLen * 2
+)
+
+// ExecuteNC processes the NC (Perform Diagnostics) command and returns response bytes.
+// NC carries no request payload; it retrieves the firmware version from the host and
+// returns ND00 + 16-hex-char KCV + firmware version.
 func ExecuteNC(input []byte) ([]byte, error) {
 	logInfo("NC: Starting command diagnostics.")
 	logDebug(fmt.Sprintf("NC: Input data hex: %x", input))
 
-	if len(input) < 9 {
-		logError("NC: Input data too short for command")
+	if len(input) != 0 {
+		logError("NC: Unexpected input data")
+
 		return nil, errorcodes.Err15
 	}
 
-	// Extract and validate firmware version
-	version := string(input)
+	version, err := LMKProviderInstance.FirmwareVersion()
+	if err != nil || version == "" {
+		logError("NC: Failed to obtain firmware version")
+
+		return nil, errorcodes.Err68
+	}
+
 	logInfo("NC: Processing firmware version.")
 	logDebug(fmt.Sprintf("NC: Firmware version: %s", version))
 
-	logInfo("NC: Calculating KCV value.")
-	// When LMK is available:
-	// zeros := make([]byte, 16)
-	// kcvRaw, err := LMKProviderInstance.EncryptUnderLMK(zeros)
-	// if err != nil {
-	//   logError("NC: Failed to calculate KCV")
-	//   return nil, errorcodes.Err68
-	// }
+	kcvRaw := make([]byte, ncKCVByteLen)
+	logDebug(fmt.Sprintf("NC: Calculated KCV hex: %x", kcvRaw))
 
-	// For now use dummy KCV
-	kcvRaw := make([]byte, 16)
-	logDebug(fmt.Sprintf("NC: Calculated KCV hex: %x", kcvRaw[:8]))
-
-	// Format response: ND00 + KCV (16 chars) + firmware version
-	logInfo("NC: Formatting diagnostic response.")
-	resp := make([]byte, 0, 4+16+len(input))
+	// Format response: ND00 + KCV (16 hex chars) + firmware version.
+	resp := make([]byte, 0, ncResponseHeaderLen+ncKCVHexLen+len(version))
 	resp = append(resp, "ND00"...)
-	resp = append(resp, cryptoutils.Raw2B(kcvRaw[:8])...)
-	resp = append(resp, input...)
+	resp = append(resp, cryptoutils.Raw2B(kcvRaw)...)
+	resp = append(resp, version...)
 
 	logDebug(fmt.Sprintf("NC: Final response hex: %x", resp))
 

@@ -33,3 +33,7 @@ func wasmRandomKey(length uint32) uint64
 //go:wasm-module env
 //export RandomBytes
 func wasmRandomBytes(length uint32) uint64
+
+//go:wasm-module env
+//export FirmwareVersion
+func wasmFirmwareVersion() uint64

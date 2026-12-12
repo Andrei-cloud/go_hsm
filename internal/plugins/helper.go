@@ -12,6 +12,7 @@ import (
 
 // AllocBuffer allocates guest memory via the wasm Alloc export and writes
 // the given host-side data slice into the guest's linear memory, returning the pointer address.
+// An empty input slice requires no guest allocation and returns (0, nil).
 func AllocBuffer(
 	ctx context.Context,
 	mod api.Module,
@@ -20,7 +21,7 @@ func AllocBuffer(
 ) (uint32, error) {
 	length := uint32(len(data))
 	if length == 0 {
-		return 0, errors.New("buffer length is zero")
+		return 0, nil
 	}
 
 	results, err := alloc.Call(ctx, uint64(length))
