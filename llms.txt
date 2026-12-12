@@ -13,7 +13,7 @@ Go module: `github.com/andrei-cloud/go_hsm` · Go 1.27+ · TinyGo 0.42+ (plugins
 
 ## Implemented HSM commands (plugins)
 
-A0 generate key · A6 import key under ZMK (X9.17 ECB or TR-31 block) · A8 export key under ZMK (X9.17 ECB or TR-31 block) · B2 echo · BU key check value · CA translate PIN TPK→ZPK · CW generate CVV · CY verify CVV · DC verify terminal PIN (ABA PVV) · EC verify interchange PIN (ABA PVV) · FA translate ZMK→ZPK · HC generate TMK/TPK/PVK · NC diagnostics · KQ ARQC verify / ARPC generate · M6 generate MAC · M8 verify MAC
+A0 generate key · A6 import key under ZMK (X9.17 ECB or TR-31 block) · A8 export key under ZMK (X9.17 ECB or TR-31 block) · B2 echo · BU key check value · CA translate PIN TPK→ZPK · CC translate PIN ZPK→ZPK · CW generate CVV · CY verify CVV · DC verify terminal PIN (ABA PVV) · EC verify interchange PIN (ABA PVV) · FA translate ZMK→ZPK · HC generate TMK/TPK/PVK · NC diagnostics · NO HSM status (mode 00) · KQ ARQC verify / ARPC generate · M6 generate MAC · M8 verify MAC
 
 ## Key packages
 
@@ -23,9 +23,9 @@ A0 generate key · A6 import key under ZMK (X9.17 ECB or TR-31 block) · A8 expo
 - `pkg/cryptoutils`, `pkg/crypto`: 3DES/DES primitives, KCV, split-key components, parity
 - `pkg/hsmplugin`: WASM guest SDK (buffers, host function imports)
 - `internal/plugins`: host-side plugin manager (wazero runtime, instance pooling, SIGHUP hot-reload)
-- `internal/server` + `github.com/andrei-cloud/anet`: framed TCP server (2-byte length, 4-byte task ID)
+- `internal/server` + `github.com/andrei-cloud/anet` (`v1.1.1`): framed TCP server (2-byte big-endian length prefix, configurable `1–255` byte echoed message header defaulting to `4` via `server.headerlength` / `GOHSM_SERVER_HEADERLENGTH` / `--header-length`, configurable `server.maxmessagesize`)
 
 ## Constraints for AI agents modifying this codebase
 
 - WASM plugins build with `-scheduler=none`: guest-linked packages must not import `testing` from non-test files, write to `os.Stdout`/`os.Stderr`, call `fmt.Sscanf`, or use `crypto/rand` directly (host CSPRNG injection via `pinblock.Rand`).
-- Verify with: `make test`, `go build ./cmd/...`, `golangci-lint run ./...` (golangci-lint v2), `make plugins` (11/12 plugins; CA build blocked by a TinyGo 0.42 liveness issue).
+- Verify with: `make test`, `go build ./cmd/...`, `golangci-lint run ./...` (golangci-lint v2), `make plugins` (builds all 18 WASM plugins).

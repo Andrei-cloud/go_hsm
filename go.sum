@@ -1,5 +1,5 @@
-github.com/andrei-cloud/anet v0.3.0 h1:2pT54tPvddyKrB0PUBKbdv4+XacoflKNloKfTHH3Flw=
-github.com/andrei-cloud/anet v0.3.0/go.mod h1:iJlQesRafq00fLxuds6llZ1vlqqFVBGHpIL6RDf1My8=
+github.com/andrei-cloud/anet v1.1.1 h1:8KUG7akz71jdi+CVyBCsMeYT+z7KAho5t3rolrblpRI=
+github.com/andrei-cloud/anet v1.1.1/go.mod h1:6D9Ego4oJF98dgrqpFqpguuPYCSEa10M/6N0+ncdqEI=
 github.com/aymanbagabas/go-osc52/v2 v2.0.1 h1:HwpRHbFMcZLEVr42D4p7XBqjyuxQH5SMiErDT4WkJ2k=
 github.com/aymanbagabas/go-osc52/v2 v2.0.1/go.mod h1:uYgXzlJ7ZpABp8OJ+exZzJJhRNQ2ASbcXHWsFqH8hp8=
 github.com/ccoveille/go-safecast/v2 v2.0.1 h1:2+mIu3gXtwmWelBia2kkxfB8eP4orTHDH7ClSlWkd6I=

@@ -13,6 +13,15 @@ import (
 )
 
 const (
+	// DefaultHeaderLength is the default Thales payShield 9000 HSM message header length in bytes.
+	DefaultHeaderLength = 4
+	// MinHeaderLength is the minimum supported HSM message header length per payShield 9000 v3.4.
+	MinHeaderLength = 1
+	// MaxHeaderLength is the maximum supported HSM message header length per payShield 9000 v3.4.
+	MaxHeaderLength = 255
+	// MaxWireMessageSize is the maximum wire frame body length (header + payload) in a 2-byte big-endian frame.
+	MaxWireMessageSize = 65535
+
 	defaultPort                  = 1500
 	defaultMaxConns              = 1000
 	defaultMaxConcurrentHandlers = 10000
@@ -24,6 +33,13 @@ const (
 	defaultPoolSize              = 10
 	configDirPerm                = 0o755
 	configFilePerm               = 0o644
+)
+
+var (
+	// ErrInvalidHeaderLength is returned when the configured HSM message header length is outside 1..255 bytes.
+	ErrInvalidHeaderLength = errors.New("invalid server header length")
+	// ErrInvalidMaxMessageSize is returned when the configured maximum wire message size is out of bounds.
+	ErrInvalidMaxMessageSize = errors.New("invalid server max message size")
 )
 
 //nolint:gochecknoglobals // config holds the process-wide configuration singleton.
@@ -39,6 +55,8 @@ type Config struct {
 	Server struct {
 		Host                  string
 		Port                  int
+		HeaderLength          int
+		MaxMessageSize        int
 		MaxConns              int
 		MaxConcurrentHandlers int
 		ReadTimeout           time.Duration
@@ -114,8 +132,58 @@ func Initialize() error {
 		}
 	}
 
-	if err := viperInst.Unmarshal(&configData); err != nil {
+	var loaded Config
+	if err := viperInst.Unmarshal(&loaded); err != nil {
 		return fmt.Errorf("unable to decode into config struct: %w", err)
+	}
+
+	if err := loaded.Validate(); err != nil {
+		return fmt.Errorf("invalid configuration: %w", err)
+	}
+
+	configData = loaded
+
+	return nil
+}
+
+// Validate checks that loaded configuration values are within supported ranges.
+func (c *Config) Validate() error {
+	if err := ValidateHeaderLength(c.Server.HeaderLength); err != nil {
+		return err
+	}
+
+	return ValidateMaxMessageSize(c.Server.MaxMessageSize, c.Server.HeaderLength)
+}
+
+// ValidateHeaderLength checks that length is within the Thales payShield 9000 v3.4 range (1..255 bytes).
+func ValidateHeaderLength(length int) error {
+	if length < MinHeaderLength || length > MaxHeaderLength {
+		return fmt.Errorf(
+			"%w: %d (must be between %d and %d)",
+			ErrInvalidHeaderLength,
+			length,
+			MinHeaderLength,
+			MaxHeaderLength,
+		)
+	}
+
+	return nil
+}
+
+// ValidateMaxMessageSize checks that size is 0 (default 65535) or between headerLength and 65535 bytes.
+func ValidateMaxMessageSize(size, headerLength int) error {
+	if size == 0 {
+		return nil
+	}
+
+	if size < headerLength || size > MaxWireMessageSize {
+		return fmt.Errorf(
+			"%w: %d (must be 0 for default or between %d and %d)",
+			ErrInvalidMaxMessageSize,
+			size,
+			headerLength,
+			MaxWireMessageSize,
+		)
 	}
 
 	return nil
@@ -124,6 +192,8 @@ func Initialize() error {
 func setDefaults(inst *viper.Viper) {
 	inst.SetDefault("server.host", "localhost")
 	inst.SetDefault("server.port", defaultPort)
+	inst.SetDefault("server.headerlength", DefaultHeaderLength)
+	inst.SetDefault("server.maxmessagesize", MaxWireMessageSize)
 	inst.SetDefault("server.maxconns", defaultMaxConns)
 	inst.SetDefault("server.maxconcurrenthandlers", defaultMaxConcurrentHandlers)
 	inst.SetDefault("server.readtimeout", defaultReadTimeout)
@@ -160,6 +230,8 @@ func ensureConfig() error {
 server:
   host: localhost
   port: 1500
+  headerlength: 4
+  maxmessagesize: 65535
   maxconns: 1000
   maxconcurrenthandlers: 10000
   readtimeout: 30s

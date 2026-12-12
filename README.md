@@ -56,8 +56,8 @@ The server answers `ND00000000000000007000-E000` — diagnostics with the firmwa
 
 Configuration is layered; the first source that provides a value wins:
 
-1. CLI flags (only when explicitly set, e.g. `--host`, `--port`)
-2. Environment variables (`GOHSM_SERVER_PORT`, `GOHSM_LOG_LEVEL`, …)
+1. CLI flags (only when explicitly set, e.g. `--host`, `--port`, `--header-length`)
+2. Environment variables (`GOHSM_SERVER_PORT`, `GOHSM_SERVER_HEADERLENGTH`, `GOHSM_SERVER_MAXMESSAGESIZE`, `GOHSM_LOG_LEVEL`, …)
 3. Config file: `./config.yaml`, `$HOME/.go_hsm/config.yaml`, or `/etc/go_hsm/config.yaml` (the first found; auto-created in `$HOME/.go_hsm` on first run)
 4. Built-in defaults
 
@@ -68,6 +68,8 @@ Configuration is layered; the first source that provides a value wins:
 server:
   host: localhost
   port: 1500
+  headerlength: 4
+  maxmessagesize: 65535
   maxconns: 1000
   maxconcurrenthandlers: 10000
   readtimeout: 30s
@@ -90,8 +92,10 @@ log:
 ### Server lifecycle
 
 ```bash
-./bin/go_hsm serve --host 0.0.0.0 --port 1500 --log-level debug
+./bin/go_hsm serve --host 0.0.0.0 --port 1500 --header-length 4 --log-level debug
 ```
+
+`server.headerlength` (`GOHSM_SERVER_HEADERLENGTH` / `--header-length`) sets the fixed HSM message header length in bytes from `1` to `255` (default `4`), matching Thales payShield 9000 v3.4. `server.maxmessagesize` (`GOHSM_SERVER_MAXMESSAGESIZE`) bounds the maximum wire frame body size (header + payload, default `65535`; set `32768` to match the payShield 32 KB per-connection buffer).
 
 | Signal | Effect |
 |--------|--------|
@@ -125,10 +129,10 @@ Implemented as WASM plugins, with more extensible via the plugin system:
 
 ## Wire Protocol
 
-Messages use the Thales/Racal framing that the `script/` helpers generate automatically:
+Messages use the Thales/Racal TCP/IP framing that the `script/` helpers generate automatically:
 
-- 2-byte big-endian length prefix (payload length)
-- 4-byte task identifier (incremental counter for message tracking)
+- 2-byte big-endian length prefix (`header + payload`, excluding the 2 length bytes)
+- Fixed-length message header (`1–255` bytes, default `4`, configured via `server.headerlength`, `GOHSM_SERVER_HEADERLENGTH`, or `--header-length`), echoed verbatim in the response whether ASCII, EBCDIC, or binary
 - Payload: two-character HSM command code + command data
 
 Responses increment the command code's second letter (`A0` → `A1` means success; `A0` → `A8`+ style codes signal errors, e.g. `Err76` function not permitted).
@@ -136,8 +140,12 @@ Responses increment the command code's second letter (`A0` → `A1` means succes
 ### Testing with the bundled scripts
 
 ```bash
-# Simple commands — send raw stdin with framing:
+# Simple commands — send raw stdin with framing (default 4-byte binary header):
 echo -ne 'A00001U' | ./script/send_with_length.sh 127.0.0.1 1500
+
+# Custom header length or explicit header bytes:
+echo -ne 'NC' | HEADER_LEN=8 ./script/send_with_length.sh 127.0.0.1 1500
+echo -ne 'NC' | HEADER='POS000000042' ./script/send_with_length.sh 127.0.0.1 1500
 
 # Commands with binary fields — parse_command.sh converts fields, then sends:
 ./script/parse_command.sh "<command-string>" 127.0.0.1 1500

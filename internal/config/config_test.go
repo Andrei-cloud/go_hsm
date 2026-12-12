@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -21,6 +22,14 @@ func TestConfig_Defaults(t *testing.T) {
 	}
 	if cfg.Server.Port <= 0 {
 		t.Errorf("expected positive port, got %d", cfg.Server.Port)
+	}
+
+	if cfg.Server.HeaderLength != DefaultHeaderLength {
+		t.Errorf("expected default header length %d, got %d", DefaultHeaderLength, cfg.Server.HeaderLength)
+	}
+
+	if cfg.Server.MaxMessageSize != MaxWireMessageSize {
+		t.Errorf("expected default max message size %d, got %d", MaxWireMessageSize, cfg.Server.MaxMessageSize)
 	}
 	if cfg.Server.MaxConns <= 0 {
 		t.Errorf("expected positive max conns, got %d", cfg.Server.MaxConns)
@@ -117,5 +126,172 @@ func TestConfig_SingleViperFlagAndFilePrecedence(t *testing.T) {
 
 	if cfg.Log.Format != "json" {
 		t.Errorf("Log.Format = %q, want %q from YAML", cfg.Log.Format, "json")
+	}
+}
+
+func resetConfigStateForTest(t *testing.T) {
+	t.Helper()
+
+	origV := viperInst
+	origFile := configFile
+	origData := configData
+
+	t.Cleanup(func() {
+		viperInst = origV
+		configFile = origFile
+		configData = origData
+	})
+
+	viperInst = newViper()
+}
+
+func writeTempConfig(t *testing.T, name, content string) string {
+	t.Helper()
+
+	cfgPath := filepath.Join(t.TempDir(), name)
+	if err := os.WriteFile(cfgPath, []byte(content), 0o600); err != nil {
+		t.Fatalf("write temp config: %v", err)
+	}
+
+	return cfgPath
+}
+
+func TestConfig_HeaderLengthPrecedence(t *testing.T) {
+	t.Run("yaml overrides default", func(t *testing.T) {
+		resetConfigStateForTest(t)
+
+		cfgPath := writeTempConfig(t, "header.yaml", "server:\n  headerlength: 12\n  maxmessagesize: 32768\n")
+		SetConfigFile(cfgPath)
+
+		if err := Initialize(); err != nil {
+			t.Fatalf("Initialize() error = %v", err)
+		}
+
+		cfg := Get()
+		if cfg.Server.HeaderLength != 12 {
+			t.Errorf("Server.HeaderLength = %d, want 12", cfg.Server.HeaderLength)
+		}
+
+		if cfg.Server.MaxMessageSize != 32768 {
+			t.Errorf("Server.MaxMessageSize = %d, want 32768", cfg.Server.MaxMessageSize)
+		}
+	})
+
+	t.Run("env overrides yaml", func(t *testing.T) {
+		resetConfigStateForTest(t)
+		t.Setenv("GOHSM_SERVER_HEADERLENGTH", "16")
+		t.Setenv("GOHSM_SERVER_MAXMESSAGESIZE", "8192")
+
+		cfgPath := writeTempConfig(t, "header.yaml", "server:\n  headerlength: 12\n  maxmessagesize: 32768\n")
+		SetConfigFile(cfgPath)
+
+		if err := Initialize(); err != nil {
+			t.Fatalf("Initialize() error = %v", err)
+		}
+
+		cfg := Get()
+		if cfg.Server.HeaderLength != 16 {
+			t.Errorf("Server.HeaderLength = %d, want 16 from env", cfg.Server.HeaderLength)
+		}
+
+		if cfg.Server.MaxMessageSize != 8192 {
+			t.Errorf("Server.MaxMessageSize = %d, want 8192 from env", cfg.Server.MaxMessageSize)
+		}
+	})
+}
+
+func TestConfig_HeaderLengthBoundFlagPrecedence(t *testing.T) {
+	resetConfigStateForTest(t)
+	t.Setenv("GOHSM_SERVER_HEADERLENGTH", "16")
+
+	cfgPath := writeTempConfig(t, "header.yaml", "server:\n  headerlength: 12\n")
+
+	flags := pflag.NewFlagSet("test", pflag.ContinueOnError)
+	flags.Int("header-length", DefaultHeaderLength, "header length")
+
+	if err := BindPFlag("server.headerlength", flags.Lookup("header-length")); err != nil {
+		t.Fatalf("BindPFlag(server.headerlength): %v", err)
+	}
+
+	if err := flags.Set("header-length", "8"); err != nil {
+		t.Fatalf("flags.Set: %v", err)
+	}
+
+	SetConfigFile(cfgPath)
+
+	if err := Initialize(); err != nil {
+		t.Fatalf("Initialize() error = %v", err)
+	}
+
+	if got := Get().Server.HeaderLength; got != 8 {
+		t.Errorf("Server.HeaderLength = %d, want 8 from bound flag", got)
+	}
+}
+
+func TestConfig_ZeroMaxMessageSizeAccepted(t *testing.T) {
+	resetConfigStateForTest(t)
+
+	cfgPath := writeTempConfig(t, "maxmsg-zero.yaml", "server:\n  headerlength: 4\n  maxmessagesize: 0\n")
+	SetConfigFile(cfgPath)
+
+	if err := Initialize(); err != nil {
+		t.Fatalf("Initialize() error = %v", err)
+	}
+
+	if got := Get().Server.MaxMessageSize; got != 0 {
+		t.Errorf("Server.MaxMessageSize = %d, want 0", got)
+	}
+}
+
+func TestConfig_HeaderLengthValidation(t *testing.T) {
+	tests := []struct {
+		name    string
+		yaml    string
+		wantErr error
+	}{
+		{
+			name:    "header length zero",
+			yaml:    "server:\n  headerlength: 0\n",
+			wantErr: ErrInvalidHeaderLength,
+		},
+		{
+			name:    "header length negative",
+			yaml:    "server:\n  headerlength: -1\n",
+			wantErr: ErrInvalidHeaderLength,
+		},
+		{
+			name:    "header length above 255",
+			yaml:    "server:\n  headerlength: 256\n",
+			wantErr: ErrInvalidHeaderLength,
+		},
+		{
+			name:    "max message size negative",
+			yaml:    "server:\n  headerlength: 4\n  maxmessagesize: -1\n",
+			wantErr: ErrInvalidMaxMessageSize,
+		},
+		{
+			name:    "max message size below header length",
+			yaml:    "server:\n  headerlength: 8\n  maxmessagesize: 4\n",
+			wantErr: ErrInvalidMaxMessageSize,
+		},
+		{
+			name:    "max message size above uint16 max",
+			yaml:    "server:\n  headerlength: 4\n  maxmessagesize: 65536\n",
+			wantErr: ErrInvalidMaxMessageSize,
+		},
+	}
+
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			resetConfigStateForTest(t)
+
+			cfgPath := writeTempConfig(t, "invalid.yaml", testCase.yaml)
+			SetConfigFile(cfgPath)
+
+			err := Initialize()
+			if !errors.Is(err, testCase.wantErr) {
+				t.Fatalf("Initialize() error = %v, want %v", err, testCase.wantErr)
+			}
+		})
 	}
 }
