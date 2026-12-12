@@ -9,7 +9,7 @@ import (
 	"strings"
 	"text/tabwriter"
 
-	"github.com/andrei-cloud/go_hsm/internal/hsm/logic"
+	"github.com/andrei-cloud/go_hsm/internal/hsm"
 	"github.com/andrei-cloud/go_hsm/pkg/crypto"
 	"github.com/andrei-cloud/go_hsm/pkg/cryptoutils"
 	"github.com/andrei-cloud/go_hsm/pkg/variantlmk"
@@ -95,8 +95,13 @@ func runCheckKey(cmd *cobra.Command, _ []string) error {
 	}
 
 	// Lookup LMK engine for variant.
-	engine, ok := logic.LMKRegistry[lmkID]
-	if !ok || engine.GetLMKType() != logic.LMKTypeVariant {
+	reg, err := hsm.NewDefaultLMKRegistry()
+	if err != nil {
+		return fmt.Errorf("failed to initialize LMK registry: %w", err)
+	}
+
+	engine, ok := reg.Lookup(lmkID)
+	if !ok || engine.GetLMKType() != hsm.LMKTypeVariant {
 		return fmt.Errorf("invalid or unsupported LMK ID '%s' for variant key", lmkID)
 	}
 
@@ -371,9 +376,17 @@ func runCheckKeyBlock(cmd *cobra.Command, keyBlock string) {
 		lmkID = "01"
 	}
 
-	engine, ok := logic.LMKRegistry[lmkID]
-	if !ok || engine.GetLMKType() != logic.LMKTypeKeyBlock {
+	reg, err := hsm.NewDefaultLMKRegistry()
+	if err != nil {
+		cmd.Printf("Error: failed to initialize LMK registry: %v\n", err)
+
+		return
+	}
+
+	engine, ok := reg.Lookup(lmkID)
+	if !ok || engine.GetLMKType() != hsm.LMKTypeKeyBlock {
 		cmd.Printf("Error: invalid LMK ID '%s' for key block\n", lmkID)
+
 		return
 	}
 

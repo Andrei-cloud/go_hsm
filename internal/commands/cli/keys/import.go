@@ -7,13 +7,14 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/andrei-cloud/go_hsm/internal/hsm/logic"
+	"github.com/andrei-cloud/go_hsm/internal/hsm"
 	"github.com/andrei-cloud/go_hsm/pkg/crypto"
 	"github.com/andrei-cloud/go_hsm/pkg/cryptoutils"
-	"github.com/andrei-cloud/go_hsm/pkg/keyblocklmk"
 	"github.com/andrei-cloud/go_hsm/pkg/variantlmk"
 	"github.com/spf13/cobra"
 )
+
+var errKeyBlockWrapUnsupported = errors.New("LMK engine does not support key block wrapping")
 
 func newImportKeyCommand() *cobra.Command {
 	cmd := &cobra.Command{
@@ -59,21 +60,26 @@ func runImportKey(cmd *cobra.Command, _ []string) error {
 	}
 
 	// Lookup LMK engine.
-	engine, ok := logic.LMKRegistry[lmkID]
+	reg, err := hsm.NewDefaultLMKRegistry()
+	if err != nil {
+		return fmt.Errorf("failed to initialize LMK registry: %w", err)
+	}
+
+	engine, ok := reg.Lookup(lmkID)
 	if !ok {
 		return fmt.Errorf("invalid LMK ID '%s'", lmkID)
 	}
 
 	// Handle based on LMK type.
 	switch engine.GetLMKType() {
-	case logic.LMKTypeVariant:
+	case hsm.LMKTypeVariant:
 		// For variant LMK, type is required.
 		if keyType == "" {
 			return errors.New("--type flag is required for variant LMK (--lmk-id 00)")
 		}
 
 		return runImportVariantKey(cmd, clearKey, keyType, scheme, forceParity, pciMode)
-	case logic.LMKTypeKeyBlock:
+	case hsm.LMKTypeKeyBlock:
 		// For key block LMK, type is configured in the TUI.
 		return runImportKeyBlockKey(cmd, clearKey, engine)
 	default:
@@ -174,25 +180,28 @@ func runImportVariantKey(cmd *cobra.Command, clearKey []byte, keyType, scheme st
 
 // runImportKeyBlockKey handles importing keys under key block LMK.
 func runImportKeyBlockKey(cmd *cobra.Command, clearKey []byte,
-	_ logic.LMKEngine,
+	engine hsm.LMKEngine,
 ) error {
+	kbProvider, ok := engine.(hsm.KeyBlockLMKProvider)
+	if !ok {
+		return errKeyBlockWrapUnsupported
+	}
+
 	cmd.Println("Importing key under Key Block LMK...")
 	cmd.Println("Please configure the key block header parameters:")
 
 	// Run interactive TUI for header configuration.
-	header, ok, err := runKeyBlockHeaderTUI()
+	header, accepted, err := runKeyBlockHeaderTUI()
 	if err != nil {
 		return fmt.Errorf("failed to configure header: %w", err)
 	}
 
-	if !ok {
+	if !accepted {
 		return errors.New("operation canceled by user")
 	}
 
-	// Use the key usage configured in the TUI (no override needed).
-
-	// Get the default AES LMK and encrypt key under key block using the configured header.
-	keyBlock, err := keyblocklmk.WrapKeyBlock(keyblocklmk.DefaultTestAESLMK, header, nil, clearKey)
+	// Wrap key under the registered key-block LMK using the configured header.
+	keyBlock, err := kbProvider.WrapWithHeader(header, clearKey)
 	if err != nil {
 		return fmt.Errorf("failed to encrypt key under key block: %w", err)
 	}
