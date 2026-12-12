@@ -12,6 +12,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Optional `HEADER_LEN` and `HEADER` environment variable support in `script/prepend_length.sh` (used by `script/send_with_length.sh`).
 - CC command: translate a PIN block from one ZPK to another under the variant LMK, optionally changing its format (01, 03, 05, 47). Parsing, PIN block decode/encode and the response body are shared with CA through a new `translatePinFields` helper.
 - NO command (HSM status, mode 00), often sent by hosts as a keep-alive. The firmware number comes from the host through the `FirmwareVersion` import, padded or cut to its 9-character field.
+- IBM 3624 PIN offset method: `cryptoutils.IBM3624IntermediatePIN`, `IBM3624Offset` and `IBM3624VerifyOffset` (the rightmost check-length digits are compared, as IBM documents the algorithm), next to `GetVisaPVV`.
+- DA and EA commands verify a terminal (TPK) or interchange (ZPK) PIN against an IBM 3624 offset, answering `00` or `01`; BK generates the offset for a PIN under a ZPK or TPK. The 12-character PIN validation data has a single `N` that the HSM replaces with the account number's last five digits (11 hex + 5 = 16 hex digits); the decimalisation table is checked for at least 8 distinct digits with none used more than four times.
 
 ### Changed
 

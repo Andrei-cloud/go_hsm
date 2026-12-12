@@ -112,12 +112,15 @@ Implemented as WASM plugins, with more extensible via the plugin system:
 | A6 | Import a key under ZMK (ANSI X9.17 ECB forms Z/X/Y, or a TR-31 `R` key block) |
 | A8 | Export a key under ZMK (ANSI X9.17 ECB forms Z/X/Y, or a TR-31 `R` key block) |
 | B2 | Echo test command |
+| BK | Generate an IBM 3624 PIN offset |
 | BU | Generate Key Check Value (KCV) |
 | CA | Translate a PIN from TPK to ZPK |
 | CC | Translate a PIN from one ZPK to another (formats 01/03/05/47) |
 | CW | Generate a Card Verification Code (CVV) |
 | CY | Verify a Card Verification Code/Value |
+| DA | Verify a Terminal PIN using the IBM 3624 offset method |
 | DC | Verify a Terminal PIN using the ABA PVV method |
+| EA | Verify an Interchange PIN using the IBM 3624 offset method |
 | EC | Verify an Interchange PIN using the ABA PVV |
 | FA | Translate a ZPK from ZMK to LMK |
 | HC | Generate a TMK, TPK or PVK variant LMK key |
