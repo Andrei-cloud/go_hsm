@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 
 	"github.com/andrei-cloud/go_hsm/internal/config"
@@ -140,15 +141,17 @@ func runServe(cmd *cobra.Command, _ []string) error {
 	stopReload := startReloadLoop(ctx, srv, hsmInstance, cfg, pluginPath)
 	defer stopReload()
 
-	return runServerUntilShutdown(ctx, srv)
+	return runServerUntilShutdown(ctx, srv, stopReload)
 }
 
-func runServerUntilShutdown(ctx context.Context, srv *server.Server) error {
+func runServerUntilShutdown(ctx context.Context, srv *server.Server, stopReload func()) error {
 	stopChan := make(chan os.Signal, 1)
 	signal.Notify(stopChan, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(stopChan)
 
 	if err := srv.Start(); err != nil {
+		stopReload()
+
 		_ = srv.ClosePluginManager()
 
 		return fmt.Errorf("failed to start server: %w", err)
@@ -160,6 +163,8 @@ func runServerUntilShutdown(ctx context.Context, srv *server.Server) error {
 	case <-ctx.Done():
 		log.Info().Msg("context canceled, shutting down server...")
 	}
+
+	stopReload()
 
 	if err := srv.Stop(); err != nil {
 		log.Error().Err(err).Msg("error during server shutdown")
@@ -205,8 +210,11 @@ func startReloadLoop(
 	signal.Notify(reloadChan, syscall.SIGHUP)
 
 	done := make(chan struct{})
+	stopped := make(chan struct{})
 
 	go func() {
+		defer close(stopped)
+
 		for {
 			select {
 			case <-reloadChan:
@@ -230,9 +238,14 @@ func startReloadLoop(
 		}
 	}()
 
+	var stopOnce sync.Once
+
 	return func() {
-		signal.Stop(reloadChan)
-		close(done)
+		stopOnce.Do(func() {
+			signal.Stop(reloadChan)
+			close(done)
+			<-stopped
+		})
 	}
 }
 

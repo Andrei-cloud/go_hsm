@@ -240,6 +240,8 @@ func (h *HostFunctions) hsmCryptoOperation(
 		return 0
 	}
 
+	defer clear(result)
+
 	return writeResultToGuest(ctx, mod, result, "crypto result")
 }
 
