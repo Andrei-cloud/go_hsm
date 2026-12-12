@@ -18,6 +18,7 @@ type LMKProvider struct {
 	EncryptUnderLMK func(plainKey []byte, keyType string, schemeTag byte) ([]byte, error)
 	DecryptUnderLMK func(encryptedKey []byte, keyType string, schemeTag byte) ([]byte, error)
 	RandomKey       func(length int) ([]byte, error)
+	FirmwareVersion func() (string, error)
 }
 
 type lmkProviderProxy struct{}
@@ -46,6 +47,15 @@ func (lmkProviderProxy) RandomKey(length int) ([]byte, error) {
 	return randomKey(length)
 }
 
+func (lmkProviderProxy) FirmwareVersion() (string, error) {
+	p := GetLMKProvider()
+	if p.FirmwareVersion != nil {
+		return p.FirmwareVersion()
+	}
+
+	return firmwareVersion()
+}
+
 func GetLMKProvider() LMKProvider {
 	p := lmkProviderPtr.Load()
 	if p != nil {
@@ -55,6 +65,7 @@ func GetLMKProvider() LMKProvider {
 		EncryptUnderLMK: encryptUnderLMK,
 		DecryptUnderLMK: decryptUnderLMK,
 		RandomKey:       randomKey,
+		FirmwareVersion: firmwareVersion,
 	}
 }
 
@@ -67,5 +78,6 @@ func SetDefaultLMKProvider() {
 		EncryptUnderLMK: encryptUnderLMK,
 		DecryptUnderLMK: decryptUnderLMK,
 		RandomKey:       randomKey,
+		FirmwareVersion: firmwareVersion,
 	})
 }

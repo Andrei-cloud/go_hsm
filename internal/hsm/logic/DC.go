@@ -1,13 +1,11 @@
 package logic
 
 import (
-	"crypto/des"
 	"encoding/hex"
 	"fmt"
 	"slices"
 
 	"github.com/andrei-cloud/go_hsm/internal/errorcodes"
-	"github.com/andrei-cloud/go_hsm/internal/hsm"
 	"github.com/andrei-cloud/go_hsm/pkg/cryptoutils"
 	"github.com/andrei-cloud/go_hsm/pkg/pinblock"
 )
@@ -21,6 +19,7 @@ const (
 	accNumSize    = 12
 	pvkiSize      = 1
 	pvvSize       = 4
+	dcMinInputLen = 16 + pvkDoubleSize + pinBlockSize + fmtCodeSize + accNumSize + pvkiSize + pvvSize
 )
 
 // ExecuteDC processes the DC (Verify PIN) command and returns response bytes.
@@ -28,10 +27,7 @@ const (
 func ExecuteDC(input []byte) ([]byte, error) {
 	logInfo("DC: starting PIN verification using Visa PVV")
 	data := input
-	// Minimum length calculation:
-	// TPK (48 for 24-byte key) + PIN Block (16) + Source PIN Block Format (2) +
-	// Account Number (12) + PVKI (2) + PVV (8) = 88 bytes.
-	if len(data) < 88 {
+	if len(data) < dcMinInputLen {
 		logError(fmt.Sprintf("DC: input data too short: %d bytes", len(data)))
 		return nil, errorcodes.Err15
 	}
@@ -193,7 +189,8 @@ func ExecuteDC(input []byte) ([]byte, error) {
 
 		// Combine PVK A and PVK B for final PVK (16 raw bytes)
 		logInfo("DC: combining PVK components")
-		decryptedPVK = slices.Concat(decryptedPVK, decryptedPVKB)
+
+		decryptedPVK = slices.Concat(decryptedPVKA, decryptedPVKB)
 
 		pvkBytesToSkip = pvkDoubleSize // Skip the two hex keys (16+16)
 	}
@@ -231,35 +228,6 @@ func ExecuteDC(input []byte) ([]byte, error) {
 	// If TPK was present, decrypt the PIN block using TPK
 	var pinBlockForClearHex string
 	if decryptedTPK != nil {
-		logInfo("DC: preparing TPK for PIN block decryption")
-		// Prepare TPK for 3DES operation
-		var fullTPK []byte
-		switch len(decryptedTPK) {
-		case 16:
-			// Double length key - use as is, with last 8 bytes repeated
-			fullTPK = make([]byte, 24)
-			copy(fullTPK, decryptedTPK)
-			copy(fullTPK[16:], decryptedTPK[:8])
-			logDebug("DC: using double-length TPK")
-		case 8:
-			// Single length key - repeat it three times
-			fullTPK = make([]byte, 24)
-			copy(fullTPK, decryptedTPK)
-			copy(fullTPK[8:], decryptedTPK)
-			copy(fullTPK[16:], decryptedTPK)
-			logDebug("DC: extended single-length TPK to triple-length")
-		default:
-			logError(fmt.Sprintf("DC: invalid TPK length: %d", len(decryptedTPK)))
-			return nil, errorcodes.Err68
-		}
-
-		// Create TPK cipher
-		tpkCipher, err := des.NewTripleDESCipher(fullTPK)
-		if err != nil {
-			logError("DC: failed to create TPK cipher")
-			return nil, errorcodes.Err68
-		}
-
 		// Convert PIN block from hex to binary
 		pinBlockBin, err := hex.DecodeString(encryptedPinBlockHex)
 		if err != nil {
@@ -270,8 +238,13 @@ func ExecuteDC(input []byte) ([]byte, error) {
 
 		// Decrypt PIN block using TPK
 		logInfo("DC: decrypting PIN block with TPK")
-		decryptedPinBlock := make([]byte, len(pinBlockBin))
-		tpkCipher.Decrypt(decryptedPinBlock, pinBlockBin)
+
+		decryptedPinBlock, err := cryptPinBlock(decryptedTPK, pinBlockBin, false)
+		if err != nil {
+			logError("DC: failed to decrypt PIN block with TPK")
+
+			return nil, errorcodes.Err68
+		}
 		pinBlockForClearHex = hex.EncodeToString(decryptedPinBlock)
 		logDebug(fmt.Sprintf("DC: decrypted PIN block value: %s", pinBlockForClearHex))
 	} else {
@@ -282,7 +255,8 @@ func ExecuteDC(input []byte) ([]byte, error) {
 
 	// Extract clear PIN from decrypted PIN block
 	logInfo("DC: validating PIN block format")
-	pinBlockFormat, err := hsm.GetPinBlockFormatFromThalesCode(formatCode)
+
+	pinBlockFormat, err := pinblock.ParseThalesFormat(formatCode)
 	if err != nil {
 		logError(fmt.Sprintf("DC: invalid PIN block format code: %s", formatCode))
 		return nil, errorcodes.Err23

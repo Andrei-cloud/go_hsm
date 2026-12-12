@@ -68,6 +68,74 @@ func TestServer_HandleMalformedAndUnknown(t *testing.T) {
 	if string(resp) != "ZA68" {
 		t.Errorf("expected ZA68, got %q", string(resp))
 	}
+
+	// NC has no special-case handling in server; without a loaded plugin it returns ND68.
+	resp, err = srv.handle(conn, []byte("NC"))
+	if err != nil {
+		t.Fatalf("unexpected error on NC without plugin: %v", err)
+	}
+
+	if string(resp) != "ND68" {
+		t.Errorf("expected ND68, got %q", string(resp))
+	}
+}
+
+func assertPluginManagerClosed(t *testing.T, manager *plugins.PluginManager, wait time.Duration) {
+	t.Helper()
+
+	deadline := time.Now().Add(wait)
+
+	for {
+		_, err := manager.ExecuteCommand("NC", nil)
+		if err != nil && err.Error() == "plugin manager is closed" {
+			return
+		}
+
+		if !time.Now().Before(deadline) {
+			t.Fatalf("expected plugin manager to be closed, got err=%v", err)
+		}
+
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestServer_SetAndClosePluginManager(t *testing.T) {
+	ctx := context.Background()
+
+	hsmInstance, err := hsm.NewHSM(hsm.FirmwareVersion, false)
+	if err != nil {
+		t.Fatalf("failed to create HSM: %v", err)
+	}
+
+	pm1 := plugins.NewPluginManager(ctx, hsmInstance)
+	pm2 := plugins.NewPluginManager(ctx, hsmInstance)
+
+	srv, err := NewServer("127.0.0.1:0", pm1)
+	if err != nil {
+		t.Fatalf("failed to create server: %v", err)
+	}
+
+	if srv.PluginManager() != pm1 {
+		t.Fatalf("initial PluginManager mismatch")
+	}
+
+	srv.SetPluginManager(pm2)
+
+	if srv.PluginManager() != pm2 {
+		t.Fatalf("reloaded PluginManager mismatch")
+	}
+
+	assertPluginManagerClosed(t, pm1, 2*time.Second)
+
+	if err := srv.ClosePluginManager(); err != nil {
+		t.Fatalf("ClosePluginManager failed: %v", err)
+	}
+
+	if srv.PluginManager() != nil {
+		t.Fatalf("expected nil PluginManager after ClosePluginManager")
+	}
+
+	assertPluginManagerClosed(t, pm2, 0)
 }
 
 func TestServer_ActiveConnsTracking(t *testing.T) {

@@ -8,6 +8,9 @@ import (
 	"time"
 
 	"github.com/andrei-cloud/go_hsm/internal/config"
+	"github.com/andrei-cloud/go_hsm/internal/hsm"
+	"github.com/andrei-cloud/go_hsm/internal/plugins"
+	"github.com/andrei-cloud/go_hsm/internal/server"
 	"github.com/spf13/cobra"
 )
 
@@ -203,4 +206,25 @@ func TestPluginPathFlagOverridesConfig(t *testing.T) {
 	if got := resolvePluginPath(serve, cfg); got != "from-flag" {
 		t.Fatalf("plugin path %q, want the flag's", got)
 	}
+}
+
+func TestStartReloadLoopStopIsIdempotent(t *testing.T) {
+	ctx := t.Context()
+
+	hsmInst, err := hsm.NewHSM(hsm.FirmwareVersion, false)
+	if err != nil {
+		t.Fatalf("NewHSM failed: %v", err)
+	}
+
+	pm := plugins.NewPluginManager(ctx, hsmInst)
+	defer func() { _ = pm.Close() }()
+
+	srv, err := server.NewServer("127.0.0.1:0", pm)
+	if err != nil {
+		t.Fatalf("NewServer failed: %v", err)
+	}
+
+	stopReload := startReloadLoop(ctx, srv, hsmInst, config.Get(), t.TempDir())
+	stopReload()
+	stopReload()
 }

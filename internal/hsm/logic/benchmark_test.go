@@ -8,13 +8,12 @@ func BenchmarkLogic_ExecuteNC(b *testing.B) {
 	if err := SetupTestLMKProvider(); err != nil {
 		b.Fatalf("setup failed: %v", err)
 	}
-	input := []byte("0007-E000")
 
 	b.ResetTimer()
 	b.ReportAllocs()
 
-	for i := 0; i < b.N; i++ {
-		resp, err := ExecuteNC(input)
+	for range b.N {
+		resp, err := ExecuteNC(nil)
 		if err != nil {
 			b.Fatalf("ExecuteNC error: %v", err)
 		}

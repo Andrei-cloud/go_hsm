@@ -1,23 +1,41 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/spf13/pflag"
 	"github.com/spf13/viper"
 )
 
+const (
+	defaultPort                  = 1500
+	defaultMaxConns              = 1000
+	defaultMaxConcurrentHandlers = 10000
+	defaultReadTimeout           = 30 * time.Second
+	defaultWriteTimeout          = 30 * time.Second
+	defaultKeepAliveInterval     = 30 * time.Second
+	defaultShutdownTimeout       = 5 * time.Second
+	defaultExecutionTimeout      = 2 * time.Second
+	defaultPoolSize              = 10
+	configDirPerm                = 0o755
+	configFilePerm               = 0o644
+)
+
+//nolint:gochecknoglobals // config holds the process-wide configuration singleton.
 var (
 	configData Config
-	v          *viper.Viper
+	viperInst  = newViper()
+	configFile string
 )
 
 // Config holds all configuration settings.
 type Config struct {
-	// Server configuration
+	// Server configuration.
 	Server struct {
 		Host                  string
 		Port                  int
@@ -29,97 +47,115 @@ type Config struct {
 		KeepAliveInterval     time.Duration
 		ShutdownTimeout       time.Duration
 	}
-	// Plugin configuration
+	// Plugin configuration.
 	Plugin struct {
 		Path             string
 		ExecutionTimeout time.Duration
 		PoolSize         int
 	}
-	// Logging configuration
+	// Logging configuration.
 	Log struct {
 		Level  string
 		Format string
 	}
 }
 
-// Initialize sets up the configuration system.
-func Initialize() error {
-	v = viper.New()
+func newViper() *viper.Viper {
+	inst := viper.New()
+	setDefaults(inst)
 
-	// Set config name and paths
-	v.SetConfigName("config")        // name of config file (without extension)
-	v.SetConfigType("yaml")          // config file type
-	v.AddConfigPath(".")             // optionally look for config in working directory
-	v.AddConfigPath("$HOME/.go_hsm") // look for config in .go_hsm directory in home
-	v.AddConfigPath("/etc/go_hsm/")  // path to look for the config file in
+	inst.SetEnvPrefix("GOHSM")
+	inst.AutomaticEnv()
+	inst.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
 
-	// Set default values
-	setDefaults()
+	return inst
+}
 
-	// Environment variables
-	v.SetEnvPrefix("GOHSM") // prefix for env vars
-	v.AutomaticEnv()        // read in environment variables that match
-	v.SetEnvKeyReplacer(    // replace dots with underscores in env vars
-		strings.NewReplacer(".", "_"),
-	)
+// SetConfigFile sets an explicit path for the YAML configuration file.
+// An empty path restores the default search locations.
+func SetConfigFile(path string) {
+	configFile = path
+}
 
-	// Create config file if it doesn't exist
-	if err := ensureConfig(); err != nil {
-		return fmt.Errorf("error creating config file: %w", err)
+// BindPFlag binds a Cobra/pflag flag to key on the single shared Viper instance.
+func BindPFlag(key string, flag *pflag.Flag) error {
+	if flag == nil {
+		return nil
 	}
 
-	// Read in config file
-	if err := v.ReadInConfig(); err != nil {
-		// It's okay if we can't find a config file, we'll use defaults
-		if _, ok := err.(viper.ConfigFileNotFoundError); !ok {
+	if err := viperInst.BindPFlag(key, flag); err != nil {
+		return fmt.Errorf("bind flag %s: %w", key, err)
+	}
+
+	return nil
+}
+
+// Initialize loads configuration from defaults, config file, environment variables,
+// and any flags bound via BindPFlag into the single shared Viper instance.
+func Initialize() error {
+	if configFile != "" {
+		viperInst.SetConfigFile(configFile)
+	} else {
+		viperInst.SetConfigFile("")
+		viperInst.SetConfigName("config")
+		viperInst.SetConfigType("yaml")
+		viperInst.AddConfigPath(".")
+		viperInst.AddConfigPath("$HOME/.go_hsm")
+		viperInst.AddConfigPath("/etc/go_hsm/")
+
+		if err := ensureConfig(); err != nil {
+			return fmt.Errorf("error creating config file: %w", err)
+		}
+	}
+
+	if err := viperInst.ReadInConfig(); err != nil {
+		if _, ok := errors.AsType[viper.ConfigFileNotFoundError](err); !ok {
 			return fmt.Errorf("error reading config file: %w", err)
 		}
 	}
 
-	// Unmarshal config into struct
-	if err := v.Unmarshal(&configData); err != nil {
+	if err := viperInst.Unmarshal(&configData); err != nil {
 		return fmt.Errorf("unable to decode into config struct: %w", err)
 	}
 
 	return nil
 }
 
-// setDefaults sets default values for all configuration options.
-func setDefaults() {
-	// Server defaults
-	v.SetDefault("server.host", "localhost")
-	v.SetDefault("server.port", 1500)
-	v.SetDefault("server.maxconns", 1000)
-	v.SetDefault("server.maxconcurrenthandlers", 10000)
-	v.SetDefault("server.readtimeout", 30*time.Second)
-	v.SetDefault("server.writetimeout", 30*time.Second)
-	v.SetDefault("server.idletimeout", 0*time.Second)
-	v.SetDefault("server.keepaliveinterval", 30*time.Second)
-	v.SetDefault("server.shutdowntimeout", 5*time.Second)
+func setDefaults(inst *viper.Viper) {
+	inst.SetDefault("server.host", "localhost")
+	inst.SetDefault("server.port", defaultPort)
+	inst.SetDefault("server.maxconns", defaultMaxConns)
+	inst.SetDefault("server.maxconcurrenthandlers", defaultMaxConcurrentHandlers)
+	inst.SetDefault("server.readtimeout", defaultReadTimeout)
+	inst.SetDefault("server.writetimeout", defaultWriteTimeout)
+	inst.SetDefault("server.idletimeout", 0*time.Second)
+	inst.SetDefault("server.keepaliveinterval", defaultKeepAliveInterval)
+	inst.SetDefault("server.shutdowntimeout", defaultShutdownTimeout)
 
-	// Plugin defaults
-	v.SetDefault("plugin.path", "plugins")
-	v.SetDefault("plugin.executiontimeout", 2*time.Second)
-	v.SetDefault("plugin.poolsize", 10)
+	inst.SetDefault("plugin.path", "plugins")
+	inst.SetDefault("plugin.executiontimeout", defaultExecutionTimeout)
+	inst.SetDefault("plugin.poolsize", defaultPoolSize)
 
-	// Logging defaults
-	v.SetDefault("log.level", "info")
-	v.SetDefault("log.format", "human")
+	inst.SetDefault("log.level", "info")
+	inst.SetDefault("log.format", "human")
 }
 
-// ensureConfig creates a default config file if none exists.
+// ensureConfig creates a default config file in $HOME/.go_hsm if none exists.
 func ensureConfig() error {
-	// Check if config file exists
-	if _, err := os.Stat(filepath.Join(os.Getenv("HOME"), ".go_hsm")); os.IsNotExist(err) {
-		// Create directory
-		if err := os.MkdirAll(filepath.Join(os.Getenv("HOME"), ".go_hsm"), 0o755); err != nil {
-			return err
+	homeDir, err := os.UserHomeDir()
+	if err != nil {
+		return fmt.Errorf("resolve user home directory: %w", err)
+	}
+
+	configDir := filepath.Join(homeDir, ".go_hsm")
+	if _, err := os.Stat(configDir); os.IsNotExist(err) {
+		if err := os.MkdirAll(configDir, configDirPerm); err != nil {
+			return fmt.Errorf("create config directory: %w", err)
 		}
 	}
 
-	configFile := filepath.Join(os.Getenv("HOME"), ".go_hsm", "config.yaml")
-	if _, err := os.Stat(configFile); os.IsNotExist(err) {
-		// Create default config file
+	defaultPath := filepath.Join(configDir, "config.yaml")
+	if _, err := os.Stat(defaultPath); os.IsNotExist(err) {
 		defaultConfig := `# GO HSM Configuration File
 server:
   host: localhost
@@ -141,8 +177,8 @@ log:
   level: info
   format: human
 `
-		if err := os.WriteFile(configFile, []byte(defaultConfig), 0o644); err != nil {
-			return err
+		if err := os.WriteFile(defaultPath, []byte(defaultConfig), configFilePerm); err != nil {
+			return fmt.Errorf("write default config file: %w", err)
 		}
 	}
 
@@ -154,7 +190,7 @@ func Get() *Config {
 	return &configData
 }
 
-// GetViper returns the viper instance.
+// GetViper returns the single shared viper instance.
 func GetViper() *viper.Viper {
-	return v
+	return viperInst
 }

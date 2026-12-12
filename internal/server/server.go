@@ -11,16 +11,26 @@ import (
 	anetserver "github.com/andrei-cloud/anet/server"
 	"github.com/andrei-cloud/go_hsm/internal/config"
 	"github.com/andrei-cloud/go_hsm/internal/errorcodes"
-	"github.com/andrei-cloud/go_hsm/internal/hsm"
 	"github.com/andrei-cloud/go_hsm/internal/plugins"
 	"github.com/andrei-cloud/go_hsm/pkg/common"
+	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 )
 
-const requestIDKey contextKey = "request_id"
+const (
+	defaultServerMaxConns              = 1000
+	defaultServerMaxConcurrentHandlers = 10000
+	defaultServerReadTimeout           = 30 * time.Second
+	defaultServerWriteTimeout          = 30 * time.Second
+	defaultServerKeepAliveInterval     = 30 * time.Second
+	defaultServerShutdownTimeout       = 5 * time.Second
+	minCommandLength                   = 2
+)
 
-// contextKey is a custom type for context keys to avoid collisions.
-type contextKey string
+var (
+	errMalformedRequest     = errors.New("malformed request")
+	errPluginManagerMissing = errors.New("plugin manager load failed")
+)
 
 // logAdapter implements anet.Logger using zerolog.
 type logAdapter struct{}
@@ -68,128 +78,120 @@ func WithConfig(cfg *config.Config) ServerOption {
 
 // Server handles HSM requests over TCP by delegating to WASM plugins.
 type Server struct {
-	ctx                 context.Context
-	address             string
-	cfg                 *config.Config
-	srv                 *anetserver.Server
-	pluginManager       *plugins.PluginManager
-	pluginManagerHolder atomic.Value // stores *plugins.PluginManager
-	hsmSvc              hsm.HSMInterface
-	requestSeq          uint64
-	activeConns         int32
-}
-
-func (s *Server) nextRequestID() string {
-	seq := atomic.AddUint64(&s.requestSeq, 1)
-	return fmt.Sprintf("%016x-%08x", time.Now().UnixNano(), seq)
+	ctx           context.Context //nolint:containedctx // Server lifecycle context passed to plugin executions.
+	address       string
+	cfg           *config.Config
+	srv           *anetserver.Server
+	pluginManager atomic.Pointer[plugins.PluginManager]
+	requestSeq    atomic.Uint64
+	activeConns   atomic.Int32
 }
 
 // NewServer configures and returns a new Server listening on the given address using the provided PluginManager.
 func NewServer(address string, pm *plugins.PluginManager, opts ...ServerOption) (*Server, error) {
-	s := &Server{
-		ctx:           context.Background(),
-		address:       address,
-		pluginManager: pm,
-		hsmSvc:        pm.HSM(),
+	srv := &Server{ //nolint:exhaustruct_v5 // optional fields populated below via options and atomic stores.
+		ctx:     context.Background(),
+		address: address,
 	}
 
 	for _, opt := range opts {
-		opt(s)
+		opt(srv)
 	}
 
-	s.pluginManagerHolder.Store(pm)
+	srv.pluginManager.Store(pm)
 
-	// Build anet ServerConfig
-	serverCfg := &anetserver.ServerConfig{
-		MaxConns:              1000,
-		MaxConcurrentHandlers: 10000,
-		ReadTimeout:           30 * time.Second,
-		WriteTimeout:          30 * time.Second,
-		IdleTimeout:           0 * time.Second,
-		KeepAliveInterval:     30 * time.Second,
-		ShutdownTimeout:       5 * time.Second,
-		Logger:                logAdapter{},
-	}
+	serverCfg := buildAnetServerConfig(srv.cfg)
+	handler := anetserver.HandlerFunc(srv.handle)
 
-	if s.cfg != nil {
-		if s.cfg.Server.MaxConns > 0 {
-			serverCfg.MaxConns = s.cfg.Server.MaxConns
-		}
-		if s.cfg.Server.MaxConcurrentHandlers > 0 {
-			serverCfg.MaxConcurrentHandlers = s.cfg.Server.MaxConcurrentHandlers
-		}
-		if s.cfg.Server.ReadTimeout > 0 {
-			serverCfg.ReadTimeout = s.cfg.Server.ReadTimeout
-		}
-		if s.cfg.Server.WriteTimeout > 0 {
-			serverCfg.WriteTimeout = s.cfg.Server.WriteTimeout
-		}
-		if s.cfg.Server.IdleTimeout > 0 {
-			serverCfg.IdleTimeout = s.cfg.Server.IdleTimeout
-		}
-		if s.cfg.Server.KeepAliveInterval > 0 {
-			serverCfg.KeepAliveInterval = s.cfg.Server.KeepAliveInterval
-		}
-		if s.cfg.Server.ShutdownTimeout > 0 {
-			serverCfg.ShutdownTimeout = s.cfg.Server.ShutdownTimeout
-		}
-	}
-
-	handler := anetserver.HandlerFunc(s.handle)
-	srv, err := anetserver.NewServer(address, handler, serverCfg)
+	netSrv, err := anetserver.NewServer(address, handler, serverCfg)
 	if err != nil {
 		return nil, fmt.Errorf("server setup failed: %w", err)
 	}
-	s.srv = srv
 
-	return s, nil
+	srv.srv = netSrv
+
+	return srv, nil
 }
 
 // Start begins listening for connections and processing requests.
 func (s *Server) Start() error {
 	log.Info().Str("address", s.address).Msg("server started")
 
-	return s.srv.Start()
+	if err := s.srv.Start(); err != nil {
+		return fmt.Errorf("start tcp server: %w", err)
+	}
+
+	return nil
 }
 
 // Stop gracefully shuts down the server.
 func (s *Server) Stop() error {
-	return s.srv.Stop()
+	if err := s.srv.Stop(); err != nil {
+		return fmt.Errorf("stop tcp server: %w", err)
+	}
+
+	return nil
 }
 
 // ActiveConns returns the current number of active connections being processed.
 func (s *Server) ActiveConns() int32 {
-	return atomic.LoadInt32(&s.activeConns)
+	return s.activeConns.Load()
 }
 
-// SetPluginManager atomically replaces the PluginManager and closes the old one.
+// PluginManager returns the currently active PluginManager.
+func (s *Server) PluginManager() *plugins.PluginManager {
+	return s.pluginManager.Load()
+}
+
+// SetPluginManager atomically replaces the active PluginManager and drains/closes
+// the previous one asynchronously so in-flight requests can finish cleanly.
 func (s *Server) SetPluginManager(newPM *plugins.PluginManager) {
-	old, ok := s.pluginManagerHolder.Load().(*plugins.PluginManager)
-	if !ok {
-		log.Error().Msg("failed to load old plugin manager")
+	old := s.pluginManager.Swap(newPM)
+	if old == nil || old == newPM {
 		return
 	}
 
-	s.pluginManagerHolder.Store(newPM)
+	go func() {
+		if err := old.Close(); err != nil {
+			log.Error().Err(err).Msg("failed to close old plugin manager")
+		}
+	}()
+}
 
-	if err := old.Close(); err != nil {
-		log.Error().Err(err).Msg("failed to close old plugin manager")
+// ClosePluginManager closes the currently active PluginManager, if any.
+func (s *Server) ClosePluginManager() error {
+	current := s.pluginManager.Swap(nil)
+	if current == nil {
+		return nil
 	}
+
+	if err := current.Close(); err != nil {
+		return fmt.Errorf("close active plugin manager: %w", err)
+	}
+
+	return nil
+}
+
+func (s *Server) nextRequestID() string {
+	seq := s.requestSeq.Add(1)
+
+	return fmt.Sprintf("%016x-%08x", time.Now().UnixNano(), seq)
 }
 
 // incrementCode returns the next command code by incrementing the second character.
 func (s *Server) incrementCode(cmd string) string {
-	b := []byte(cmd)
-	if len(b) < 2 {
+	buf := []byte(cmd)
+	if len(buf) < minCommandLength {
 		return cmd
 	}
-	if b[1] == 'Z' {
-		b[1] = 'A'
+
+	if buf[1] == 'Z' {
+		buf[1] = 'A'
 	} else {
-		b[1]++
+		buf[1]++
 	}
 
-	return string(b)
+	return string(buf)
 }
 
 // errorResponse constructs an error response with code 68.
@@ -197,114 +199,167 @@ func (s *Server) errorResponse(cmd string) []byte {
 	return []byte(s.incrementCode(cmd) + errorcodes.Err68.CodeOnly())
 }
 
-// Enhanced error handling and logging for unknown commands and errors.
+// handle routes an incoming framed HSM request to the matching WASM plugin.
 func (s *Server) handle(conn *anetserver.ServerConn, data []byte) ([]byte, error) {
-	atomic.AddInt32(&s.activeConns, 1)
-	defer atomic.AddInt32(&s.activeConns, -1)
+	s.activeConns.Add(1)
+	defer s.activeConns.Add(-1)
 
-	if len(data) < 2 {
-		return nil, errors.New("malformed request")
+	if len(data) < minCommandLength {
+		return nil, errMalformedRequest
 	}
 
 	requestID := s.nextRequestID()
-
-	if log.Debug().Enabled() {
-		client := ""
-		if conn != nil && conn.Conn != nil && conn.Conn.RemoteAddr() != nil {
-			client = conn.Conn.RemoteAddr().String()
-		}
+	if isLogLevelEnabled(zerolog.DebugLevel) {
 		log.Debug().
 			Str("event", "handle_start").
-			Str("client_ip", client).
+			Str("client_ip", remoteAddr(conn)).
 			Str("request_id", requestID).
 			Msg("starting request handling")
 	}
 
-	cmd := string(data[:2])
-	origPayload := data[2:]
+	cmd := string(data[:minCommandLength])
+	payload := data[minCommandLength:]
 
-	var resp []byte
-	var execErr error
-
-	pm, ok := s.pluginManagerHolder.Load().(*plugins.PluginManager)
-	if !ok {
+	manager := s.pluginManager.Load()
+	if manager == nil {
 		log.Error().
 			Str("event", "plugin_manager_load_error").
 			Str("request_id", requestID).
 			Msg("failed to load plugin manager")
 
-		return nil, errors.New("plugin manager load failed")
+		return nil, errPluginManagerMissing
 	}
 
-	execPayload := origPayload
-	if cmd == "NC" {
-		execPayload = []byte(s.hsmSvc.FirmwareVersion())
-	}
-
-	// Pass requestID via context for plugin and plugin logs
-	ctx := context.WithValue(srvContextOrDefault(s), requestIDKey, requestID)
-	resp, execErr = pm.ExecuteCommandWithContext(ctx, cmd, execPayload)
+	ctx := plugins.WithRequestID(srvContextOrDefault(s), requestID)
+	resp, execErr := manager.ExecuteCommandWithContext(ctx, cmd, payload)
 
 	if execErr != nil {
 		resp = s.errorResponse(cmd)
-		if log.Warn().Enabled() {
-			client := ""
-			if conn != nil && conn.Conn != nil && conn.Conn.RemoteAddr() != nil {
-				client = conn.Conn.RemoteAddr().String()
-			}
-			if execErr.Error() == "unknown command" {
-				log.Warn().
-					Str("event", "unknown_command").
-					Str("client_ip", client).
-					Str("command", cmd).
-					Msg("Command not recognized, responding with error code")
-			} else {
-				log.Error().
-					Str("event", "plugin_error").
-					Str("client_ip", client).
-					Str("command", cmd).
-					Err(execErr).
-					Msg("Plugin execution failed")
-			}
-		}
+		logExecutionError(conn, cmd, execErr)
 	}
 
-	// logging with duration and error status
-	if log.Info().Enabled() || execErr != nil {
-		client := ""
-		if conn != nil && conn.Conn != nil && conn.Conn.RemoteAddr() != nil {
-			client = conn.Conn.RemoteAddr().String()
-		}
-		reqStr := common.FormatData(data)
-		respStr := common.FormatData(resp)
-		if execErr != nil {
-			log.Error().
-				Str("event", "request_processed").
-				Str("client_ip", client).
-				Str("command", cmd).
-				Str("request_id", requestID).
-				Str("request", reqStr).
-				Str("response", respStr).
-				Err(execErr).
-				Msg("command execution failed")
-		} else if log.Info().Enabled() {
-			log.Info().
-				Str("event", "request_processed").
-				Str("client_ip", client).
-				Str("command", cmd).
-				Str("request_id", requestID).
-				Str("request", reqStr).
-				Str("response", respStr).
-				Msg("command processed")
-		}
-	}
+	logRequestOutcome(conn, cmd, requestID, data, resp, execErr)
 
 	return resp, nil
+}
+
+func buildAnetServerConfig(cfg *config.Config) *anetserver.ServerConfig {
+	serverCfg := &anetserver.ServerConfig{
+		MaxConns:              defaultServerMaxConns,
+		MaxConcurrentHandlers: defaultServerMaxConcurrentHandlers,
+		ReadTimeout:           defaultServerReadTimeout,
+		WriteTimeout:          defaultServerWriteTimeout,
+		IdleTimeout:           0 * time.Second,
+		KeepAliveInterval:     defaultServerKeepAliveInterval,
+		ShutdownTimeout:       defaultServerShutdownTimeout,
+		Logger:                logAdapter{},
+	}
+
+	if cfg == nil {
+		return serverCfg
+	}
+
+	applyPositiveInt(&serverCfg.MaxConns, cfg.Server.MaxConns)
+	applyPositiveInt(&serverCfg.MaxConcurrentHandlers, cfg.Server.MaxConcurrentHandlers)
+	applyPositiveDuration(&serverCfg.ReadTimeout, cfg.Server.ReadTimeout)
+	applyPositiveDuration(&serverCfg.WriteTimeout, cfg.Server.WriteTimeout)
+	applyPositiveDuration(&serverCfg.IdleTimeout, cfg.Server.IdleTimeout)
+	applyPositiveDuration(&serverCfg.KeepAliveInterval, cfg.Server.KeepAliveInterval)
+	applyPositiveDuration(&serverCfg.ShutdownTimeout, cfg.Server.ShutdownTimeout)
+
+	return serverCfg
+}
+
+func applyPositiveInt(dst *int, val int) {
+	if val > 0 {
+		*dst = val
+	}
+}
+
+func applyPositiveDuration(dst *time.Duration, val time.Duration) {
+	if val > 0 {
+		*dst = val
+	}
+}
+
+func remoteAddr(conn *anetserver.ServerConn) string {
+	if conn != nil && conn.Conn != nil && conn.Conn.RemoteAddr() != nil {
+		return conn.Conn.RemoteAddr().String()
+	}
+
+	return ""
+}
+
+func isLogLevelEnabled(level zerolog.Level) bool {
+	return zerolog.GlobalLevel() <= level && log.Logger.GetLevel() <= level
+}
+
+func logExecutionError(conn *anetserver.ServerConn, cmd string, execErr error) {
+	if !isLogLevelEnabled(zerolog.WarnLevel) {
+		return
+	}
+
+	client := remoteAddr(conn)
+	if errors.Is(execErr, plugins.ErrUnknownCommand) {
+		log.Warn().
+			Str("event", "unknown_command").
+			Str("client_ip", client).
+			Str("command", cmd).
+			Msg("Command not recognized, responding with error code")
+
+		return
+	}
+
+	log.Error().
+		Str("event", "plugin_error").
+		Str("client_ip", client).
+		Str("command", cmd).
+		Err(execErr).
+		Msg("Plugin execution failed")
+}
+
+func logRequestOutcome(
+	conn *anetserver.ServerConn,
+	cmd, requestID string,
+	req, resp []byte,
+	execErr error,
+) {
+	if execErr == nil && !isLogLevelEnabled(zerolog.InfoLevel) {
+		return
+	}
+
+	client := remoteAddr(conn)
+	reqStr := common.FormatData(req)
+	respStr := common.FormatData(resp)
+
+	if execErr != nil {
+		log.Error().
+			Str("event", "request_processed").
+			Str("client_ip", client).
+			Str("command", cmd).
+			Str("request_id", requestID).
+			Str("request", reqStr).
+			Str("response", respStr).
+			Err(execErr).
+			Msg("command execution failed")
+
+		return
+	}
+
+	log.Info().
+		Str("event", "request_processed").
+		Str("client_ip", client).
+		Str("command", cmd).
+		Str("request_id", requestID).
+		Str("request", reqStr).
+		Str("response", respStr).
+		Msg("command processed")
 }
 
 func srvContextOrDefault(s *Server) context.Context {
 	if s != nil && s.ctx != nil {
 		return s.ctx
 	}
+
 	return context.Background()
 }

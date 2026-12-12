@@ -10,8 +10,11 @@ import (
 	"github.com/tetratelabs/wazero/api"
 )
 
+var errAllocNullPointer = errors.New("alloc returned null pointer")
+
 // AllocBuffer allocates guest memory via the wasm Alloc export and writes
 // the given host-side data slice into the guest's linear memory, returning the pointer address.
+// An empty input slice requires no guest allocation and returns (0, nil).
 func AllocBuffer(
 	ctx context.Context,
 	mod api.Module,
@@ -20,7 +23,7 @@ func AllocBuffer(
 ) (uint32, error) {
 	length := uint32(len(data))
 	if length == 0 {
-		return 0, errors.New("buffer length is zero")
+		return 0, nil
 	}
 
 	results, err := alloc.Call(ctx, uint64(length))
@@ -33,6 +36,9 @@ func AllocBuffer(
 
 	// The wasm Alloc returns a packed u64 ptr<<32|len, so high 32 bits is ptr.
 	ptr := api.DecodeU32(results[0] >> 32)
+	if ptr == 0 {
+		return 0, errAllocNullPointer
+	}
 
 	if !mod.Memory().Write(ptr, data) {
 		return 0, errors.New("memory write failed: bounds exceeded")

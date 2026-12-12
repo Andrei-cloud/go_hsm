@@ -9,7 +9,10 @@ import (
 	"github.com/andrei-cloud/go_hsm/pkg/cryptoutils"
 )
 
-const testLMKKeyHex = "0123456789ABCDEFFEDCBA9876543210"
+const (
+	testLMKKeyHex       = "0123456789ABCDEFFEDCBA9876543210"
+	testFirmwareVersion = "7000-E000"
+)
 
 // SetupTestLMKProvider sets LMKProviderInstance to a deterministic test provider for unit tests.
 // The test provider uses a fixed LMK key and deterministic random key generation.
@@ -31,6 +34,9 @@ func SetupTestLMKProvider() error {
 			return encryptedKey, nil
 		},
 		RandomKey: testRandomKey,
+		FirmwareVersion: func() (string, error) {
+			return testFirmwareVersion, nil
+		},
 	})
 
 	return nil

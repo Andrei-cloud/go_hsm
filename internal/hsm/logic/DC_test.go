@@ -64,6 +64,18 @@ func TestExecuteDC(t *testing.T) {
 			want:    "DD00",
 			wantErr: nil,
 		},
+		{
+			name:    "Valid two single-length PVK components verification should pass",
+			input:   validTPK + "0123456789ABCDEF0123456789ABCDEF" + "CB4EBC0180DFED6E01345513804937" + "1" + "2677",
+			want:    "DD00",
+			wantErr: nil,
+		},
+		{
+			name:    "Valid two single-length PVK components wrong PVV fails",
+			input:   validTPK + "0123456789ABCDEF0123456789ABCDEF" + "CB4EBC0180DFED6E01345513804937" + "1" + "9999",
+			want:    "",
+			wantErr: errorcodes.Err01,
+		},
 	}
 
 	for _, tt := range tests {
