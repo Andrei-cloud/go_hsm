@@ -8,7 +8,10 @@ import (
 )
 
 // ExecuteKQ implements the KQ HSM command for ARQC verification and/or ARPC generation.
-// Command supports Visa VIS CVN 10 (scheme 0) with modes 0, 1, 2.
+// Command supports Visa VIS CVN 10 (scheme 0) and Mastercard M/Chip (scheme 1),
+// each with modes 0 (verify), 1 (verify+ARPC) and 2 (ARPC). The scheme byte
+// matches the Scheme ID Way4's HSM adapter sends; both schemes use an Option A
+// UDK and ARPC method 1 (a 2-byte ARC).
 func ExecuteKQ(input []byte) ([]byte, error) {
 	logInfo("KQ: Starting ARQC/ARPC command execution")
 	logDebug(fmt.Sprintf("KQ: Input length: %d, hex: %x", len(input), input))

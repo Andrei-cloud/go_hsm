@@ -59,9 +59,9 @@ func TestExecuteKQ(t *testing.T) {
 			expectedErr: errorcodes.Err15,
 		},
 		{
-			name: "Unsupported scheme 1",
+			name: "Unsupported scheme 2",
 			inputFunc: func() []byte {
-				input := []byte("01")
+				input := []byte("02")
 				input = append(input, []byte(validMKACHex)...)
 				input = append(input, validPANPSN...)
 				input = append(input, validATC...)
