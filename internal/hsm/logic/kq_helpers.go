@@ -45,7 +45,13 @@ func parseModeAndScheme(input []byte) (mode, scheme byte, err error) {
 	}
 
 	scheme = input[1] - '0'
-	if scheme != 0 {
+	// Supported cryptogram schemes, matching the Scheme ID byte Way4's HSM
+	// adapter sends in the KQ request:
+	//   0 = Visa VIS (CVN 10), 1 = Mastercard M/Chip.
+	// Both use an Option A UDK and ARPC method 1 (a 2-byte ARC). M/Chip is
+	// currently computed with the same algorithm as Visa CVN 10; a session-key
+	// (CSK) M/Chip variant is a follow-up pending card-scheme confirmation.
+	if scheme > 1 {
 		return 0, 0, errorcodes.Err68
 	}
 
@@ -102,13 +108,16 @@ func decryptAndValidateMKAC(mkacHex string, isVariantLMK bool) ([]byte, error) {
 		return nil, errorcodes.Err10
 	}
 
-	if !cryptoutils.CheckKeyParity(clearMKAC) {
-		return nil, errorcodes.Err10
-	}
-
 	if len(clearMKAC) != 16 {
 		return nil, errorcodes.Err27
 	}
+
+	// Enforce odd parity instead of rejecting, matching CW/CY and a real
+	// payShield: (3)DES ignores parity bits, so normalising them cannot change
+	// the derived ICC key or the cryptogram. Way4's AC master key is not always
+	// stored with odd parity, and rejecting it here (device RC 10) blocked ARQC
+	// verification for a key the HSM can legitimately use.
+	clearMKAC = cryptoutils.FixKeyParity(clearMKAC)
 
 	return clearMKAC, nil
 }
