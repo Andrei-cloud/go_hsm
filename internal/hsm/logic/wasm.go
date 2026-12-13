@@ -37,3 +37,11 @@ func wasmRandomBytes(length uint32) uint64
 //go:wasm-module env
 //export FirmwareVersion
 func wasmFirmwareVersion() uint64
+
+//go:wasm-module env
+//export EncryptPINUnderLMK
+func wasmEncryptPINUnderLMK(pinPtr, pinLen, accountPtr, accountLen uint32) uint64
+
+//go:wasm-module env
+//export DecryptPINUnderLMK
+func wasmDecryptPINUnderLMK(encPtr, encLen, accountPtr, accountLen uint32) uint64

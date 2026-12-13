@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"math"
 
+	"github.com/andrei-cloud/go_hsm/internal/errorcodes"
 	"github.com/andrei-cloud/go_hsm/internal/hsm"
+	"github.com/andrei-cloud/go_hsm/pkg/cryptoutils"
 	"github.com/andrei-cloud/go_hsm/pkg/hsmplugin"
 	"github.com/rs/zerolog/log"
 	"github.com/tetratelabs/wazero"
@@ -100,6 +102,20 @@ func (h *HostFunctions) registerCryptoFunctions() {
 			)
 		}), lmkParams, u64Result).
 		Export("DecryptUnderLMK")
+
+	pinParams := []api.ValueType{api.ValueTypeI32, api.ValueTypeI32, api.ValueTypeI32, api.ValueTypeI32}
+
+	h.builder.NewFunctionBuilder().
+		WithGoModuleFunction(api.GoModuleFunc(func(ctx context.Context, mod api.Module, stack []uint64) {
+			stack[0] = h.pinUnderLMK(ctx, mod, stack, true)
+		}), pinParams, u64Result).
+		Export("EncryptPINUnderLMK")
+
+	h.builder.NewFunctionBuilder().
+		WithGoModuleFunction(api.GoModuleFunc(func(ctx context.Context, mod api.Module, stack []uint64) {
+			stack[0] = h.pinUnderLMK(ctx, mod, stack, false)
+		}), pinParams, u64Result).
+		Export("DecryptPINUnderLMK")
 
 	h.builder.NewFunctionBuilder().
 		WithGoModuleFunction(api.GoModuleFunc(func(ctx context.Context, mod api.Module, stack []uint64) {
@@ -306,4 +322,68 @@ func (h *HostFunctions) firmwareVersion(ctx context.Context, mod api.Module) uin
 	}
 
 	return writeResultToGuest(ctx, mod, ver, "firmware version")
+}
+
+// pinUnderLMK answers EncryptPINUnderLMK (encrypt) or DecryptPINUnderLMK. The guest
+// passes the PIN (clear or under the LMK) and the 12-digit account number. The result
+// written back starts with a two-character status, so the guest can answer the right
+// error code: "00" followed by the PIN, or an HSM error code alone ("14" for a PIN
+// under the LMK that is invalid for this account, "24" for a PIN length out of range,
+// "15" for bad input, "68" otherwise).
+func (h *HostFunctions) pinUnderLMK(ctx context.Context, mod api.Module, stack []uint64, encrypt bool) uint64 {
+	view, err := readMemory(mod, api.DecodeU32(stack[0]), api.DecodeU32(stack[1]))
+	if err != nil {
+		log.Error().Err(err).Msg("failed to read PIN for PIN under LMK")
+
+		return writeResultToGuest(ctx, mod, []byte(errorcodes.Err15.CodeOnly()), "pin under lmk")
+	}
+
+	// readMemory returns a view into guest linear memory; copy the sensitive PIN
+	// into a host slice so clearing it zeroes host memory, not the guest's.
+	value := make([]byte, len(view))
+	copy(value, view)
+
+	defer clear(value)
+
+	account, err := readMemory(mod, api.DecodeU32(stack[2]), api.DecodeU32(stack[3]))
+	if err != nil {
+		log.Error().Err(err).Msg("failed to read account number for PIN under LMK")
+
+		return writeResultToGuest(ctx, mod, []byte(errorcodes.Err15.CodeOnly()), "pin under lmk")
+	}
+
+	var out string
+	if encrypt {
+		out, err = h.hsm.EncryptPINUnderLMK(string(value), string(account))
+	} else {
+		out, err = h.hsm.DecryptPINUnderLMK(string(value), string(account))
+	}
+
+	if err != nil {
+		log.Error().Err(err).Bool("encrypt", encrypt).Msg("PIN under LMK failed")
+
+		return writeResultToGuest(ctx, mod, []byte(pinUnderLMKErrorCode(err)), "pin under lmk")
+	}
+
+	result := []byte(pinUnderLMKOK + out)
+	defer clear(result)
+
+	return writeResultToGuest(ctx, mod, result, "pin under lmk")
+}
+
+// pinUnderLMKOK is the status prefix of a successful PIN under LMK result.
+const pinUnderLMKOK = "00"
+
+// pinUnderLMKErrorCode maps a PIN under LMK failure to its HSM error code.
+func pinUnderLMKErrorCode(err error) string {
+	switch {
+	case errors.Is(err, cryptoutils.ErrPINUnderLMKInvalid):
+		return errorcodes.Err14.CodeOnly()
+	case errors.Is(err, cryptoutils.ErrPINUnderLMKLength):
+		return errorcodes.Err24.CodeOnly()
+	case errors.Is(err, cryptoutils.ErrPINUnderLMKAccount):
+		return errorcodes.Err15.CodeOnly()
+	default:
+		return errorcodes.Err68.CodeOnly()
+	}
 }
