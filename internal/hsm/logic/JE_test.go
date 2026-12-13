@@ -108,9 +108,10 @@ func TestExecuteJG(t *testing.T) {
 		{name: "unknown format", input: keyed + "99" + jAccount + enc, format: iso0, wantErr: errorcodes.Err23},
 		{name: "key parity", input: "U" + jBadParity + "01" + jAccount + enc, format: iso0, wantErr: errorcodes.Err11},
 		{name: "truncated", input: keyed + "01" + "4000", format: iso0, wantErr: errorcodes.Err15},
-		{name: "trailing junk after PIN", input: keyed + "01" + jAccount + enc + "XYZ", format: iso0, wantErr: errorcodes.Err14},
-		{name: "malformed LMK identifier", input: keyed + "01" + jAccount + enc + "%X", format: iso0, wantErr: errorcodes.Err15},
+		{name: "junk after PIN", input: keyed + "01" + jAccount + enc + "XYZ", format: iso0, wantErr: errorcodes.Err14},
+		{name: "malformed LMK id", input: keyed + "01" + jAccount + enc + "%X", format: iso0, wantErr: errorcodes.Err15},
 		{name: "empty PIN under LMK", input: keyed + "01" + jAccount, format: iso0, wantErr: errorcodes.Err15},
+		{name: "LMK id, no PIN", input: keyed + "01" + jAccount + "%00", format: iso0, wantErr: errorcodes.Err15},
 	}
 
 	for _, test := range tests {

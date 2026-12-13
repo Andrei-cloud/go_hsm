@@ -37,20 +37,23 @@ func ExecuteJG(input []byte) ([]byte, error) {
 	// bytes stay in the field so DecryptPINUnderLMK rejects them (14) rather than
 	// being silently dropped.
 	enc := string(data[jgHeadLen:])
-	if enc == "" {
-		logError("JG: missing PIN under the LMK")
 
-		return nil, errorcodes.Err15
-	}
-
-	if i := strings.IndexByte(enc, '%'); i >= 0 {
-		if id := enc[i+1:]; len(id) != lmkIDLen || !isDecimal(id) {
+	if idx := strings.IndexByte(enc, '%'); idx >= 0 {
+		if id := enc[idx+1:]; len(id) != lmkIDLen || !isDecimal(id) {
 			logError("JG: malformed LMK identifier")
 
 			return nil, errorcodes.Err15
 		}
 
-		enc = enc[:i]
+		enc = enc[:idx]
+	}
+
+	// The empty-PIN check runs after stripping the optional LMK identifier, so
+	// that "%<2N>" with no PIN also fails with Err15 rather than Err24.
+	if enc == "" {
+		logError("JG: missing PIN under the LMK")
+
+		return nil, errorcodes.Err15
 	}
 
 	pin, err := LMKProviderInstance.DecryptPINUnderLMK(enc, account)
