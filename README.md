@@ -123,6 +123,7 @@ Implemented as WASM plugins, with more extensible via the plugin system:
 | EA | Verify an Interchange PIN using the IBM 3624 offset method |
 | EC | Verify an Interchange PIN using the ABA PVV |
 | FA | Translate a ZPK from ZMK to LMK |
+| HA | Generate a TAK under a TMK (ANSI X9.17) and the LMK |
 | HC | Generate a TMK, TPK or PVK variant LMK key |
 | NC | Network diagnostics (firmware version) |
 | NO | HSM status (mode 00; often used as a keep-alive) |

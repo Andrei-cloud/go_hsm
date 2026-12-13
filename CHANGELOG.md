@@ -14,6 +14,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - NO command (HSM status, mode 00), often sent by hosts as a keep-alive. The firmware number comes from the host through the `FirmwareVersion` import, padded or cut to its 9-character field.
 - IBM 3624 PIN offset method: `cryptoutils.IBM3624IntermediatePIN`, `IBM3624Offset` and `IBM3624VerifyOffset` (the rightmost check-length digits are compared, as IBM documents the algorithm), next to `GetVisaPVV`.
 - DA and EA commands verify a terminal (TPK) or interchange (ZPK) PIN against an IBM 3624 offset, answering `00` or `01`; BK generates the offset for a PIN under a ZPK or TPK. The 12-character PIN validation data has a single `N` that the HSM replaces with the account number's last five digits (11 hex + 5 = 16 hex digits); the decimalisation table is checked for at least 8 distinct digits with none used more than four times.
+- HA command: generate a double-length TAK and return it under a TMK (ANSI X9.17 ECB, scheme `X`) and under the variant LMK (key type 003, scheme `U`). The optional key scheme fields and LMK identifier are read and checked; a variant scheme under the TMK answers 26, as under a ZMK in A8.
 
 ### Changed
 
