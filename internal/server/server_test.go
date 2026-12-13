@@ -486,7 +486,7 @@ func TestServer_ConfigurableHeaderLengthsTCP(t *testing.T) {
 			}
 			defer conn.Close()
 
-			frameCfg := anet.FrameConfig{HeaderSize: testCase.headerLen} //nolint:exhaustruct_v5 // default framing fields.
+			frameCfg := anet.FrameConfig{HeaderSize: testCase.headerLen}
 			for idx, hdr := range testCase.headers {
 				req := append(append([]byte(nil), hdr...), []byte("ZZpayload")...)
 				if err := frameCfg.Write(conn, req); err != nil {
@@ -533,7 +533,7 @@ func TestServer_RejectsFrameShorterThanHeaderLength(t *testing.T) {
 	}
 	defer goodConn.Close()
 
-	frameCfg := anet.FrameConfig{HeaderSize: 8} //nolint:exhaustruct_v5 // default framing fields.
+	frameCfg := anet.FrameConfig{HeaderSize: 8}
 	if err := frameCfg.Write(goodConn, []byte("HDR00001ZZ")); err != nil {
 		t.Fatalf("write valid frame: %v", err)
 	}
@@ -596,7 +596,7 @@ func TestServer_MaxMessageSizeEnforcementTCP(t *testing.T) {
 func TestServer_BrokerInteropCustomHeader(t *testing.T) {
 	_, addr := startTestServer(t, WithHeaderLength(8))
 
-	frameCfg := anet.FrameConfig{ //nolint:exhaustruct_v5 // default length encoding and max size.
+	frameCfg := anet.FrameConfig{
 		HeaderSize:     8,
 		HeaderEncoding: anet.HeaderASCIIDecimal,
 		HeaderPrefix:   []byte("SW"),

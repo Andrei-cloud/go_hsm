@@ -116,7 +116,7 @@ and the format code that was used to create the PIN block.`,
 const formatTabPadding = 2
 
 func newFormatsCommand() *cobra.Command {
-	return &cobra.Command{ //nolint:exhaustruct_v5 // only command metadata and RunE are needed.
+	return &cobra.Command{
 		Use:   "formats",
 		Short: "List supported PIN block formats",
 		Long: `List all supported PIN block formats with their descriptions.
