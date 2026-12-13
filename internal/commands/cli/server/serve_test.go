@@ -191,7 +191,7 @@ func TestPluginPathFlagOverridesConfig(t *testing.T) {
 	t.Cleanup(func() { cfg.Plugin.Path = configured })
 
 	// A stand-in for the root command, which owns the persistent flag.
-	root := &cobra.Command{Use: "go_hsm"} //nolint:exhaustruct // only the flag matters here.
+	root := &cobra.Command{Use: "go_hsm"}
 	root.PersistentFlags().String("plugin-path", "plugins", "path to plugin directory")
 
 	serve := NewServeCommand()
@@ -369,7 +369,7 @@ func TestRunServeHeaderLengthFlagOverridesConfig(t *testing.T) {
 	}
 	defer conn.Close()
 
-	frameCfg := anet.FrameConfig{HeaderSize: 8} //nolint:exhaustruct_v5 // default length/header encoding.
+	frameCfg := anet.FrameConfig{HeaderSize: 8}
 	if err := frameCfg.Write(conn, []byte("SW000001ZZ")); err != nil {
 		t.Fatalf("failed to write request frame: %v", err)
 	}

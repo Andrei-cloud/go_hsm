@@ -101,7 +101,7 @@ type Server struct {
 
 // NewServer configures and returns a new Server listening on the given address using the provided PluginManager.
 func NewServer(address string, pm *plugins.PluginManager, opts ...ServerOption) (*Server, error) {
-	srv := &Server{ //nolint:exhaustruct_v5 // optional fields populated below via options and atomic stores.
+	srv := &Server{
 		ctx:     context.Background(),
 		address: address,
 	}
@@ -288,7 +288,7 @@ func buildAnetServerConfig(
 		return nil, err
 	}
 
-	serverCfg := &anetserver.ServerConfig{ //nolint:exhaustruct_v5 // optional tuning fields use anet defaults.
+	serverCfg := &anetserver.ServerConfig{
 		MaxConns:              defaultServerMaxConns,
 		MaxConcurrentHandlers: defaultServerMaxConcurrentHandlers,
 		ReadTimeout:           defaultServerReadTimeout,
@@ -297,7 +297,7 @@ func buildAnetServerConfig(
 		KeepAliveInterval:     defaultServerKeepAliveInterval,
 		ShutdownTimeout:       defaultServerShutdownTimeout,
 		Logger:                logAdapter{},
-		Frame: anet.FrameConfig{ //nolint:exhaustruct_v5 // Broker-only and default encoding fields remain zero.
+		Frame: anet.FrameConfig{
 			HeaderSize:     headerSize,
 			MaxMessageSize: maxMsgSize,
 		},
