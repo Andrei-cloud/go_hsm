@@ -12,6 +12,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Optional `HEADER_LEN` and `HEADER` environment variable support in `script/prepend_length.sh` (used by `script/send_with_length.sh`).
 - CC command: translate a PIN block from one ZPK to another under the variant LMK, optionally changing its format (01, 03, 05, 47). Parsing, PIN block decode/encode and the response body are shared with CA through a new `translatePinFields` helper.
 - NO command (HSM status, mode 00), often sent by hosts as a keep-alive. The firmware number comes from the host through the `FirmwareVersion` import, padded or cut to its 9-character field.
+- HA command: generate a double-length TAK and return it under a TMK (ANSI X9.17 ECB, scheme `X`) and under the variant LMK (key type 003, scheme `U`). The optional key scheme fields and LMK identifier are read and checked; a variant scheme under the TMK answers 26, as under a ZMK in A8.
 
 ### Changed
 
