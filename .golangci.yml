@@ -6,6 +6,7 @@ linters:
   disable:
     - depguard # no rules configured; with default:all it flags every non-stdlib import
     - exhaustruct # deprecated since v2.13.0; v1 config disabled its predecessor (exhaustivestruct), restoring that intent
+    - exhaustruct_v5 # replacement for exhaustruct since v2.13.0; Go zero-value struct literals and table tests are idiomatic
     - gomodguard # deprecated since v2.12.0; replaced by gomodguard_v2
     - noinlineerr # conflicts with the codebase-wide `if err := f(); err != nil` idiom
     - nonamedreturns
