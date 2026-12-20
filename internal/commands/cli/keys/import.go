@@ -60,7 +60,7 @@ func runImportKey(cmd *cobra.Command, _ []string) error {
 	}
 
 	// Lookup LMK engine.
-	reg, err := hsm.NewDefaultLMKRegistry()
+	reg, err := loadLMKRegistryWithConfig()
 	if err != nil {
 		return fmt.Errorf("failed to initialize LMK registry: %w", err)
 	}

@@ -6,6 +6,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- End-to-end Thales Key-Block LMK (`'S'`, Version `'1'`) support across host, WASM ABI, and HSM command plugins following the Thales payShield 9000 v3.4 specification:
+  - Hardened `pkg/keyblocklmk` wire format (real 4-digit decimal block length written prior to AES-CBC encryption and AES-CMAC, TR-31/Thales `Tag(2A) || TotalLen(2H) || Value` optional blocks, constant-time MAC verification, key material zeroization) and wired `LMKRegistry` into `HSM` (`"00"` default Variant LMK, `"01"` default AES-256 Key-Block LMK, plus custom slots `"01"`–`"99"` via `lmk.keyblocks`).
+  - Added 5 host↔WASM Key-Block imports (`WrapLMKKeyBlock`, `UnwrapLMKKeyBlock`, `EncryptPINUnderKeyBlockLMK`, `DecryptPINUnderKeyBlockLMK`, `LMKTypeForID`) and a unified `readLMKKey` + `validateLMKContext` policy engine enforcing Key Usage (`A6`), Algorithm (`A7`), Mode of Use (`A8`), Exportability (`29`/`AA`), key length (`A5`), mixed-scheme (`A1`), cross-slot (`A2`), and trailing `%<LMK ID>` (`13`/`A3`) checks.
+  - Added Key-Block LMK support to `A0` (`FFF`/`S`/`#` attributes, TDES and AES-128/192/256 keys, AES-CMAC KCV), `BU` (`FF`/`S`, `;0<KCVType>`), `HC`, `CA`, `CC`, `DC`, `EC`, `DA`, `EA`, `BK`, `JC`, `JE`, `JG`, `M6`, `M8`, `A6`, `A8` (with Exportability `'N'`/`'E'`/`'S'` enforcement), `FA`, `CW`, `CY`, and `KQ`, while keeping `HA` strictly Variant-LMK-only (`A1` on Key-Block input).
+  - Added payShield v3.4 AES Key-Block PIN under LMK (`'J' + 32H`, account-bound AES-128-CBC + 3-byte AES-CMAC tag, error code `46` on invalid tag) in `pkg/cryptoutils` and `JC`/`JE`/`JG`.
+  - Added optional `lmk.keyblocks` configuration (`"01"`–`"99"` -> 64-hex-char AES-256 keys) in `config.yaml`, wired into `go_hsm serve`, `keys import`, and `keys check`, with `keys check --keyblock` automatically resolving the LMK ID from header bytes `14-15` when `--lmk-id` is omitted.
+
 ## [0.5.0] - 2026-12-21
 
 ### Added
@@ -85,7 +94,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Thales variant-LMK key generation, import and check CLI commands (`keys generate|import|check`) with parity validation and interactive TUI for key block headers.
 - Key block support for Thales `S` format key blocks.
 
-[Unreleased]: https://github.com/andrei-cloud/go_hsm/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/andrei-cloud/go_hsm/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/andrei-cloud/go_hsm/releases/tag/v0.5.0
 [0.4.1]: https://github.com/andrei-cloud/go_hsm/releases/tag/v0.4.1
 [0.4.0]: https://github.com/andrei-cloud/go_hsm/releases/tag/v0.4.0
 [0.3.0]: https://github.com/andrei-cloud/go_hsm/releases/tag/v0.3.0

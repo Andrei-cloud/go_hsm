@@ -9,6 +9,7 @@ import (
 	"strings"
 	"text/tabwriter"
 
+	"github.com/andrei-cloud/go_hsm/internal/config"
 	"github.com/andrei-cloud/go_hsm/internal/hsm"
 	"github.com/andrei-cloud/go_hsm/pkg/crypto"
 	"github.com/andrei-cloud/go_hsm/pkg/cryptoutils"
@@ -370,13 +371,11 @@ func runCheckKeyBlock(cmd *cobra.Command, keyBlock string) {
 	cmd.Printf("- Encrypted Key Data: %d bytes\n", encryptedKeyBytes)
 	cmd.Printf("- MAC: %d bytes\n", macBytes)
 
-	// Determine key-block LMK ID
-	lmkID, _ := cmd.Flags().GetString("lmk-id")
-	if lmkID == "00" {
-		lmkID = "01"
-	}
+	// Determine key-block LMK ID: honor explicit --lmk-id flag; otherwise resolve from
+	// header bytes 14-15, falling back to default key-block LMK ("01") if "00" or empty.
+	lmkID := resolveCheckKeyBlockLMKID(cmd, reserved)
 
-	reg, err := hsm.NewDefaultLMKRegistry()
+	reg, err := loadLMKRegistryWithConfig()
 	if err != nil {
 		cmd.Printf("Error: failed to initialize LMK registry: %v\n", err)
 
@@ -393,10 +392,6 @@ func runCheckKeyBlock(cmd *cobra.Command, keyBlock string) {
 	// Decrypt key block
 	clearKey, err := engine.DecryptUnderLMK([]byte(keyBlock), "", scheme, lmkID)
 	if err != nil {
-		if strings.Contains(err.Error(), "mac verification failed") {
-			cmd.Printf("Key block validation failed: %v\n", err)
-			return
-		}
 		cmd.Printf("Key block validation failed: %v\n", err)
 
 		return
@@ -404,4 +399,33 @@ func runCheckKeyBlock(cmd *cobra.Command, keyBlock string) {
 
 	cmd.Println("Key block validated.")
 	cmd.Printf("Clear Key: %X\n", clearKey)
+}
+
+func resolveCheckKeyBlockLMKID(cmd *cobra.Command, headerLMKID string) string {
+	if cmd.Flags().Changed("lmk-id") {
+		lmkID, _ := cmd.Flags().GetString("lmk-id")
+
+		return lmkID
+	}
+
+	if headerLMKID != "" && headerLMKID != hsm.DefaultVariantLMKID {
+		return headerLMKID
+	}
+
+	return hsm.DefaultKeyBlockLMKID
+}
+
+func loadLMKRegistryWithConfig() (*hsm.LMKRegistry, error) {
+	reg, err := hsm.NewDefaultLMKRegistry()
+	if err != nil {
+		return nil, fmt.Errorf("default LMK registry: %w", err)
+	}
+
+	for lmkID, lmkHex := range config.Get().LMK.KeyBlocks {
+		if err := reg.RegisterKeyBlockLMK(lmkID, lmkHex); err != nil {
+			return nil, fmt.Errorf("register configured key-block LMK %s: %w", lmkID, err)
+		}
+	}
+
+	return reg, nil
 }

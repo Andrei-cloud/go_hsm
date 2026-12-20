@@ -295,3 +295,69 @@ func TestConfig_HeaderLengthValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestConfig_KeyBlockLMKs(t *testing.T) {
+	validAES256 := "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"
+
+	t.Run("valid custom key-block LMKs", func(t *testing.T) {
+		resetConfigStateForTest(t)
+
+		yaml := "lmk:\n  keyblocks:\n    \"01\": \"" + validAES256 + "\"\n    \"02\": \"" + validAES256 + "\"\n"
+		cfgPath := writeTempConfig(t, "lmk.yaml", yaml)
+		SetConfigFile(cfgPath)
+
+		if err := Initialize(); err != nil {
+			t.Fatalf("Initialize() error = %v", err)
+		}
+
+		cfg := Get()
+		if len(cfg.LMK.KeyBlocks) != 2 {
+			t.Fatalf("LMK.KeyBlocks count = %d, want 2", len(cfg.LMK.KeyBlocks))
+		}
+
+		if cfg.LMK.KeyBlocks["02"] != validAES256 {
+			t.Fatalf("LMK.KeyBlocks[02] = %q, want %q", cfg.LMK.KeyBlocks["02"], validAES256)
+		}
+	})
+
+	invalidCases := []struct {
+		name    string
+		yaml    string
+		wantErr error
+	}{
+		{
+			name:    "reserved slot 00 rejected",
+			yaml:    "lmk:\n  keyblocks:\n    \"00\": \"" + validAES256 + "\"\n",
+			wantErr: ErrInvalidLMKID,
+		},
+		{
+			name:    "non-numeric slot rejected",
+			yaml:    "lmk:\n  keyblocks:\n    \"AB\": \"" + validAES256 + "\"\n",
+			wantErr: ErrInvalidLMKID,
+		},
+		{
+			name:    "short key rejected",
+			yaml:    "lmk:\n  keyblocks:\n    \"02\": \"0123456789ABCDEF\"\n",
+			wantErr: ErrInvalidLMKKey,
+		},
+		{
+			name:    "non-hex key rejected",
+			yaml:    "lmk:\n  keyblocks:\n    \"02\": \"" + "ZZZZ" + validAES256[4:] + "\"\n",
+			wantErr: ErrInvalidLMKKey,
+		},
+	}
+
+	for _, testCase := range invalidCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			resetConfigStateForTest(t)
+
+			cfgPath := writeTempConfig(t, "invalid-lmk.yaml", testCase.yaml)
+			SetConfigFile(cfgPath)
+
+			err := Initialize()
+			if !errors.Is(err, testCase.wantErr) {
+				t.Fatalf("Initialize() error = %v, want %v", err, testCase.wantErr)
+			}
+		})
+	}
+}

@@ -86,6 +86,13 @@ plugin:
 log:
   level: info
   format: human
+
+# Optional: register or override AES-256 Key-Block LMK slots ("01"-"99"; "00" is reserved for Variant LMK).
+# Slot "01" is preloaded with the built-in test AES-256 Key-Block LMK by default.
+# lmk:
+#   keyblocks:
+#     "01": "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"
+#     "02": "FEDCBA9876543210FEDCBA9876543210FEDCBA9876543210FEDCBA9876543210"
 ```
 </details>
 
@@ -108,40 +115,35 @@ Implemented as WASM plugins, with more extensible via the plugin system:
 
 | Command | Description |
 |---------|-------------|
-| A0 | Generate a random key |
-| A6 | Import a key under ZMK (ANSI X9.17 ECB forms Z/X/Y, or a TR-31 `R` key block) |
-| A8 | Export a key under ZMK (ANSI X9.17 ECB forms Z/X/Y, or a TR-31 `R` key block) |
+| A0 | Generate a random key (Variant LMK or Key Block `S`/`FFF`/`#` attributes, DES/3DES/AES) |
+| A6 | Import a key under ZMK (ANSI X9.17 ECB forms Z/X/Y or TR-31 `R` key block, into Variant or Key Block `S` LMK) |
+| A8 | Export a key under ZMK (ANSI X9.17 ECB forms Z/X/Y or TR-31 `R` key block, with Key Block exportability enforcement) |
 | B2 | Echo test command |
-| BK | Generate an IBM 3624 PIN offset |
-| BU | Generate Key Check Value (KCV) |
-| CA | Translate a PIN from TPK to ZPK |
-| CC | Translate a PIN from one ZPK to another (formats 01/03/05/47) |
-| CW | Generate a Card Verification Code (CVV) |
-| CY | Verify a Card Verification Code/Value |
-| DA | Verify a Terminal PIN using the IBM 3624 offset method |
-| DC | Verify a Terminal PIN using the ABA PVV method |
-| EA | Verify an Interchange PIN using the IBM 3624 offset method |
-| EC | Verify an Interchange PIN using the ABA PVV |
-| FA | Translate a ZPK from ZMK to LMK |
-| HA | Generate a TAK under a TMK (ANSI X9.17) and the LMK |
-| HC | Generate a TMK, TPK or PVK variant LMK key |
-| JC | Translate a PIN from TPK to LMK encryption (PIN under LMK: see the note below) |
-| JE | Translate a PIN from ZPK to LMK encryption (PIN under LMK: see the note below) |
-| JG | Translate a PIN from LMK to ZPK encryption (PIN under LMK: see the note below) |
+| BK | Generate an IBM 3624 PIN offset (Variant or Key Block `S`) |
+| BU | Generate Key Check Value (KCV; DES/3DES or AES-CMAC for Key Block `S`/`FF`) |
+| CA | Translate a PIN from TPK to ZPK (Variant or Key Block `S`) |
+| CC | Translate a PIN from one ZPK to another (formats 01/03/05/47, Variant or Key Block `S`) |
+| CW | Generate a Card Verification Code (CVV, Variant or Key Block `S`) |
+| CY | Verify a Card Verification Code/Value (Variant or Key Block `S`) |
+| DA | Verify a Terminal PIN using the IBM 3624 offset method (Variant or Key Block `S`) |
+| DC | Verify a Terminal PIN using the ABA PVV method (Variant or Key Block `S`) |
+| EA | Verify an Interchange PIN using the IBM 3624 offset method (Variant or Key Block `S`) |
+| EC | Verify an Interchange PIN using the ABA PVV (Variant or Key Block `S`) |
+| FA | Translate a ZPK from ZMK to LMK (ECB or TR-31 `R`, Variant or Key Block `S`) |
+| HA | Generate a TAK under a TMK (ANSI X9.17) and the Variant LMK (Variant-only per payShield v3.4) |
+| HC | Generate a TMK, TPK or PVK under a TMK and LMK (Variant or Key Block `S`) |
+| JC | Translate a PIN from TPK to LMK encryption (Variant PIN or AES Key Block `'J' + 32H`) |
+| JE | Translate a PIN from ZPK to LMK encryption (Variant PIN or AES Key Block `'J' + 32H`) |
+| JG | Translate a PIN from LMK to ZPK encryption (Variant PIN or AES Key Block `'J' + 32H`) |
 | NC | Network diagnostics (firmware version) |
 | NO | HSM status (mode 00; often used as a keep-alive) |
-| KQ | ARQC verification and/or ARPC generation |
-| M6 | Generate a MAC (ISO/IEC 9797-1 algorithm 1 or 3, TAK or ZAK, single block) |
-| M8 | Verify a MAC (ISO/IEC 9797-1 algorithm 1 or 3, TAK or ZAK, single block) |
+| KQ | ARQC verification and/or ARPC generation (Visa VIS CVN 10 and Mastercard M/Chip, Variant or Key Block `S`) |
+| M6 | Generate a MAC (ISO/IEC 9797-1 algorithm 1 or 3, TAK/ZAK/Key Block `FFF`, single block) |
+| M8 | Verify a MAC (ISO/IEC 9797-1 algorithm 1 or 3, TAK/ZAK/Key Block `FFF`, single block) |
 
-**PIN under LMK (JC, JE, JG).** Under the variant LMK, a PIN encrypted under the LMK is
-PIN length + 1 decimal digits, bound to the 12-digit account number, as on a payShield.
-The encoding is go_hsm's own (`cryptoutils.EncryptPINUnderLMK`, under LMK pair 02-03): it
-round-trips between go_hsm commands but is **not byte-compatible with a physical
-payShield**, so values cannot be exchanged with a real HSM. Opening one with another
-account number, or a changed value, answers `14` (a single check digit, so 1 in 10
-such values still opens to a wrong PIN). The PIN is encrypted and decrypted on the host
-side (`EncryptPINUnderLMK` / `DecryptPINUnderLMK` imports); plugins never see the LMK.
+**Key-Block LMK (`S`, Version `1`).** The server preloads slot `00` (Variant LMK) and slot `01` (AES-256 Key-Block LMK) by default, and accepts additional AES-256 slots `01`–`99` under `lmk.keyblocks` in `config.yaml`. Key-Block commands accept optional trailing `%<LMK ID>` selectors and strictly enforce Thales payShield 9000 v3.4 Key Usage (`A6`), Algorithm (`A7`), Mode of Use (`A8`), Exportability (`29`/`AA`), key length (`A5`), and LMK slot consistency (`A1`/`A2`/`A3`/`13`).
+
+**PIN under LMK (JC, JE, JG).** Under a Variant LMK, a PIN encrypted under the LMK is PIN length + 1 decimal digits, bound to the 12-digit account number (`cryptoutils.EncryptPINUnderLMK`, simulator-specific encoding under LMK pair 02-03, not byte-compatible with a physical payShield). Under an AES Key-Block LMK (`S`), `JC`/`JE`/`JG` use the payShield v3.4 `'J' + 32H` format (account-bound AES-128-CBC with a 3-byte AES-CMAC authentication tag; invalid tags return error `46`, wrong account or tampered ciphertext returns `14`). All LMK PIN encryption and decryption happens host-side; plugins never see the LMK.
 
 ## Wire Protocol
 
@@ -233,7 +235,7 @@ With `--lmk-id 01` the import opens an interactive TUI (Bubble Tea) for composin
 ./bin/go_hsm keys check --keyblock S1009651TB00S00003F7FA0520BABA0C6A99E88E82D48040FA4826CA256996A532A1E0059A90B472E477C5926420CA4C7
 ```
 
-Prints a field-by-field breakdown of Thales `S`/`K` and TR-31 `R` key block headers (version, length, usage, algorithm, mode of use, exportability, optional blocks, LMK ID), the encrypted key data, and the MAC section. Add `--lmk-index` to validate the MAC against a configured LMK.
+Prints a field-by-field breakdown of Thales `S`/`K` and TR-31 `R` key block headers (version, length, usage, algorithm, mode of use, exportability, optional blocks, LMK ID), the encrypted key data, and the MAC section. Automatically resolves the Key-Block LMK slot from header bytes `14-15` (or pass `--lmk-id` to override) to verify the MAC and decrypt the clear key.
 
 ### PIN blocks
 
