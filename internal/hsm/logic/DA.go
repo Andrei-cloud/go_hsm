@@ -13,44 +13,34 @@ const (
 	ibmVerifyHeadLen = pinLengthFieldLen + pinBlockHexLen + pinFormatCodeLen
 )
 
-// ExecuteDA verifies a terminal PIN by the IBM 3624 offset method.
-//
-// Request: TPK, PVK (each 16H, 'U' + 32H or 'T' + 48H under the LMK), maximum PIN length
-// (2N), PIN block (16H), format code (2N), check length (2N), account number (12N),
-// decimalisation table (16N), PIN validation data (12A, a single 'N' marks where the
-// account's last five digits go) and offset (12H, left-justified, padded with 'F'),
-// optionally followed by '%' + LMK identifier (2N).
-// Response: "DB00" when the PIN verifies, "DB01" when it does not. go_hsm answers "00",
-// not the legacy v3.4 "02" double-length-PVK warning, and uses a variable-length offset
-// (one digit per PIN digit).
+// ExecuteDA verifies a terminal PIN by the IBM 3624 offset method under Variant LMK or Key Block LMK ('S').
 func ExecuteDA(input []byte) ([]byte, error) {
-	return verifyIBMOffset("DA", "DB", tpkKeyType, input)
+	return verifyIBMOffset("DA", "DB", tpkKeyType, []string{"P0", "71"}, input)
 }
 
 // ExecuteEA is DA for a PIN block under a ZPK (interchange PIN); it answers "EB00" or "EB01".
 func ExecuteEA(input []byte) ([]byte, error) {
-	return verifyIBMOffset("EA", "EB", zpkKeyType, input)
+	return verifyIBMOffset("EA", "EB", zpkKeyType, []string{"P0", "72"}, input)
 }
 
-func verifyIBMOffset(cmd, respCode, keyType string, input []byte) ([]byte, error) {
+func verifyIBMOffset(cmd, respCode, keyType string, pinKeyUsages []string, input []byte) ([]byte, error) {
 	logInfo(cmd + ": Starting IBM 3624 offset PIN verification.")
 
-	key, data, err := readLMKKeyChecked(cmd, "PIN key", input, keyType, errorcodes.Err10)
+	pinKey, pvkKey, data, err := readIBMVerifyKeys(cmd, keyType, pinKeyUsages, input)
 	if err != nil {
 		return nil, err
 	}
 
-	pvk, data, err := readLMKKeyChecked(cmd, "PVK", data, pvkKeyType, errorcodes.Err11)
+	blockHex, formatCode, fields, offset, lmkID, err := readIBMVerifyFields(cmd, data)
 	if err != nil {
 		return nil, err
 	}
 
-	blockHex, formatCode, fields, offset, err := readIBMVerifyFields(cmd, data)
-	if err != nil {
+	if _, _, err := validateLMKContext(cmd, lmkID, pinKey, pvkKey); err != nil {
 		return nil, err
 	}
 
-	pin, err := openIBMPin(cmd, key, blockHex, formatCode, fields.account)
+	pin, err := openIBMPin(cmd, pinKey.ClearKey, blockHex, formatCode, fields.account)
 	if err != nil {
 		return nil, err
 	}
@@ -61,7 +51,7 @@ func verifyIBMOffset(cmd, respCode, keyType string, input []byte) ([]byte, error
 		return nil, errorcodes.Err24
 	}
 
-	natural, err := ibmIntermediate(cmd, pvk, fields)
+	natural, err := ibmIntermediate(cmd, pvkKey.ClearKey, fields)
 	if err != nil {
 		return nil, err
 	}
@@ -82,20 +72,55 @@ func verifyIBMOffset(cmd, respCode, keyType string, input []byte) ([]byte, error
 	return []byte(respCode + "00"), nil
 }
 
+func readIBMVerifyKeys(
+	cmd, keyType string,
+	pinKeyUsages []string,
+	input []byte,
+) (UnwrappedLMKKey, UnwrappedLMKKey, []byte, error) {
+	pinKeyPolicy := LMKKeyPolicy{
+		VariantKeyType: keyType,
+		AllowedUsages:  pinKeyUsages,
+		AllowedAlgs:    "DT",
+		AllowedModes:   "BD",
+		ParityErr:      errorcodes.Err10,
+		AllowPlain16H:  true,
+	}
+
+	pinKey, data, err := readLMKKey(cmd, "PIN key", input, pinKeyPolicy, "")
+	if err != nil {
+		return UnwrappedLMKKey{}, UnwrappedLMKKey{}, nil, err
+	}
+
+	pvkPolicy := LMKKeyPolicy{
+		VariantKeyType: pvkKeyType,
+		AllowedUsages:  []string{"V0", "V1"},
+		AllowedAlgs:    "DT",
+		AllowedModes:   "BCV",
+		ParityErr:      errorcodes.Err11,
+		AllowPlain16H:  true,
+	}
+
+	pvkKey, data, err := readLMKKey(cmd, "PVK", data, pvkPolicy, "")
+	if err != nil {
+		return UnwrappedLMKKey{}, UnwrappedLMKKey{}, nil, err
+	}
+
+	return pinKey, pvkKey, data, nil
+}
+
 // readIBMVerifyFields reads DA/EA's maximum PIN length (2N), PIN block (16H), format code
-// (2N), IBM 3624 fields and the offset (12H), accepting an optional '%' + LMK identifier
-// after the offset and rejecting any other trailing data.
-func readIBMVerifyFields(cmd string, data []byte) (string, string, ibmFields, string, error) {
+// (2N), IBM 3624 fields, offset (12H), and optional '%' + LMK identifier (2N).
+func readIBMVerifyFields(cmd string, data []byte) (string, string, ibmFields, string, string, error) {
 	if len(data) < ibmVerifyHeadLen {
 		logError(cmd + ": insufficient data for PIN block fields")
 
-		return "", "", ibmFields{}, "", errorcodes.Err15
+		return "", "", ibmFields{}, "", "", errorcodes.Err15
 	}
 
 	if !isAllDigits(string(data[:pinLengthFieldLen])) {
 		logError(cmd + ": maximum PIN length is not numeric")
 
-		return "", "", ibmFields{}, "", errorcodes.Err15
+		return "", "", ibmFields{}, "", "", errorcodes.Err15
 	}
 
 	blockHex := string(data[pinLengthFieldLen : pinLengthFieldLen+pinBlockHexLen])
@@ -103,20 +128,21 @@ func readIBMVerifyFields(cmd string, data []byte) (string, string, ibmFields, st
 
 	fields, rest, err := readIBMFields(cmd, data[ibmVerifyHeadLen:])
 	if err != nil {
-		return "", "", ibmFields{}, "", err
+		return "", "", ibmFields{}, "", "", err
 	}
 
 	if len(rest) < ibmOffsetLen {
 		logError(cmd + ": missing offset")
 
-		return "", "", ibmFields{}, "", errorcodes.Err15
+		return "", "", ibmFields{}, "", "", errorcodes.Err15
 	}
 
 	offset := strings.TrimRight(string(rest[:ibmOffsetLen]), "F")
 
-	if err := skipIBMLMKID(cmd, rest[ibmOffsetLen:]); err != nil {
-		return "", "", ibmFields{}, "", err
+	lmkID, err := readIBMLMKID(cmd, rest[ibmOffsetLen:])
+	if err != nil {
+		return "", "", ibmFields{}, "", "", err
 	}
 
-	return blockHex, formatCode, fields, offset, nil
+	return blockHex, formatCode, fields, offset, lmkID, nil
 }

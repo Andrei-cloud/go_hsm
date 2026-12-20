@@ -25,8 +25,6 @@ const (
 	minPINLength     = 4
 	maxPINLength     = 12
 
-	ibmLMKIDFlag = '%'
-	ibmLMKIDLen  = 2
 	ibmHexDigits = "0123456789ABCDEF"
 )
 
@@ -36,32 +34,6 @@ type ibmFields struct {
 	account    string
 	decTable   string
 	validation string
-}
-
-// readLMKKeyChecked reads a key under the LMK (16H, 'U' + 32H or 'T' + 48H), decrypts
-// it as keyType and checks its parity, answering parityErr on a parity error.
-func readLMKKeyChecked(cmd, name string, data []byte, keyType string, parityErr error) ([]byte, []byte, error) {
-	scheme, enc, rest, err := readKeyUnderLMK(data)
-	if err != nil {
-		logError(cmd + ": invalid " + name)
-
-		return nil, nil, err
-	}
-
-	clearKey, err := LMKProviderInstance.DecryptUnderLMK(enc, keyType, scheme)
-	if err != nil {
-		logError(cmd + ": " + name + " decryption failed")
-
-		return nil, nil, errorcodes.Err68
-	}
-
-	if !cryptoutils.CheckKeyParity(clearKey) {
-		logError(cmd + ": " + name + " parity error")
-
-		return nil, nil, parityErr
-	}
-
-	return clearKey, rest, nil
 }
 
 // readIBMFields reads the check length (2N, 04-12), account number (12N), decimalisation
@@ -169,21 +141,21 @@ func ibmIntermediate(cmd string, pvk []byte, fields ibmFields) (string, error) {
 	return natural, nil
 }
 
-// skipIBMLMKID accepts an optional '%' + LMK identifier (2N) after the request and
-// rejects any other trailing data, as the key-scheme commands do.
-func skipIBMLMKID(cmd string, data []byte) error {
-	if len(data) == 0 {
-		return nil
+// readIBMLMKID parses an optional '%' + LMK identifier (2N) after the request and
+// rejects any other trailing data.
+func readIBMLMKID(cmd string, data []byte) (string, error) {
+	lmkID, rest, err := parseOptionalLMKID(cmd, data)
+	if err != nil {
+		return "", err
 	}
 
-	id := string(data)
-	if len(id) == 1+ibmLMKIDLen && id[0] == ibmLMKIDFlag && isAllDigits(id[1:]) {
-		return nil
+	if len(rest) > 0 {
+		logError(cmd + ": unexpected trailing data")
+
+		return "", errorcodes.Err15
 	}
 
-	logError(cmd + ": unexpected trailing data")
-
-	return errorcodes.Err15
+	return lmkID, nil
 }
 
 // isAllDigits reports whether digits is non-empty and every byte is an ASCII digit.

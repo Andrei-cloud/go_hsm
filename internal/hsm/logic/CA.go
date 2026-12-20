@@ -5,43 +5,50 @@ import (
 	"slices"
 
 	"github.com/andrei-cloud/go_hsm/internal/errorcodes"
-	"github.com/andrei-cloud/go_hsm/pkg/cryptoutils"
 )
 
 // ExecuteCA translates a PIN block encrypted under a TPK to one encrypted under
-// a ZPK or BDK under Variant LMK.
+// a ZPK or BDK, supporting both Variant LMK and Thales Key Block LMK ('S').
 func ExecuteCA(input []byte) ([]byte, error) {
 	logInfo("CA: Starting PIN block translation.")
 	logDebug(fmt.Sprintf("CA: Input length: %d, hex: %x", len(input), input))
 
-	srcClear, data, err := readTaggedLMKKey("CA", input, "002")
+	srcPolicy := LMKKeyPolicy{
+		VariantKeyType: tpkKeyType,
+		AllowedUsages:  []string{"P0", "71"},
+		AllowedAlgs:    "DT",
+		AllowedModes:   "BD",
+		ParityErr:      errorcodes.Err10,
+		AllowXScheme:   true,
+		BadSchemeErr:   errorcodes.Err15,
+	}
+
+	srcKey, data, err := readLMKKey("CA", "source TPK", input, srcPolicy, "")
 	if err != nil {
 		return nil, err
 	}
 
-	dstKeyType, data, err := parseCADestinationKeyType(data)
+	dstKeyType, dstUsages, data, err := parseCADestinationKeyType(data)
 	if err != nil {
 		return nil, err
 	}
 
-	dstClear, data, err := readTaggedLMKKey("CA", data, dstKeyType)
+	dstPolicy := LMKKeyPolicy{
+		VariantKeyType: dstKeyType,
+		AllowedUsages:  dstUsages,
+		AllowedAlgs:    "DT",
+		AllowedModes:   "BE",
+		ParityErr:      errorcodes.Err11,
+		AllowXScheme:   true,
+		BadSchemeErr:   errorcodes.Err15,
+	}
+
+	dstKey, data, err := readLMKKey("CA", "destination key", data, dstPolicy, "")
 	if err != nil {
 		return nil, err
 	}
 
-	if !cryptoutils.CheckKeyParity(srcClear) {
-		logError("CA: Source key parity check failed")
-
-		return nil, errorcodes.Err10
-	}
-
-	if !cryptoutils.CheckKeyParity(dstClear) {
-		logError("CA: Destination key parity check failed")
-
-		return nil, errorcodes.Err11
-	}
-
-	body, err := translatePinFields("CA", srcClear, dstClear, data)
+	body, err := translatePinFields("CA", srcKey, dstKey, data)
 	if err != nil {
 		return nil, err
 	}
@@ -52,19 +59,19 @@ func ExecuteCA(input []byte) ([]byte, error) {
 	return resp, nil
 }
 
-func parseCADestinationKeyType(data []byte) (string, []byte, error) {
+func parseCADestinationKeyType(data []byte) (string, []string, []byte, error) {
 	if len(data) < 1 {
 		logError("CA: Missing destination key")
 
-		return "", nil, errorcodes.Err15
+		return "", nil, nil, errorcodes.Err15
 	}
 
 	switch data[0] {
 	case '*':
-		return "009", data[1:], nil
+		return "009", []string{"B0", "41"}, data[1:], nil
 	case '~':
-		return "609", data[1:], nil
+		return "609", []string{"B0", "41"}, data[1:], nil
 	default:
-		return "001", data, nil
+		return zpkKeyType, []string{"P0", "72"}, data, nil
 	}
 }
