@@ -4,27 +4,21 @@ import (
 	"github.com/andrei-cloud/go_hsm/internal/errorcodes"
 )
 
-// ExecuteJE translates a PIN from a PIN block under a ZPK to encryption under the LMK.
-//
-// Request: ZPK ('U' + 32H, 'T' + 48H or 'X' + 32H under the LMK), PIN block (16H), its
-// format code (2N) and the account number (12N).
-// Response: "JF00" + the PIN under the LMK (PIN length + 1 digits).
-//
-// The PIN under the LMK uses go_hsm's own encoding (see cryptoutils.EncryptPINUnderLMK):
-// it round-trips through JG inside go_hsm but is not byte-compatible with a payShield.
+// ExecuteJE translates a PIN from a PIN block under a ZPK to encryption under the LMK
+// (Variant LMK decimal encoding, or AES Key-Block LMK 'J' + 32H format).
 func ExecuteJE(input []byte) ([]byte, error) {
-	return pinBlockToLMK("JE", "JF", zpkPinKeyType, input)
+	return pinBlockToLMK("JE", "JF", zpkPinKeyType, []string{"P0", "72"}, input)
 }
 
 // ExecuteJC is JE for a PIN block under a TPK; it answers "JD00" + the PIN under the LMK.
 func ExecuteJC(input []byte) ([]byte, error) {
-	return pinBlockToLMK("JC", "JD", tpkPinKeyType, input)
+	return pinBlockToLMK("JC", "JD", tpkPinKeyType, []string{"P0", "71"}, input)
 }
 
-func pinBlockToLMK(cmd, respCode, keyType string, input []byte) ([]byte, error) {
+func pinBlockToLMK(cmd, respCode, keyType string, allowedUsages []string, input []byte) ([]byte, error) {
 	logInfo(cmd + ": translating a PIN block to encryption under the LMK")
 
-	key, data, err := readPINKey(cmd, input, keyType, errorcodes.Err10)
+	pinKey, data, err := readPINKey(cmd, input, keyType, allowedUsages, "BD", errorcodes.Err10)
 	if err != nil {
 		return nil, err
 	}
@@ -39,12 +33,34 @@ func pinBlockToLMK(cmd, respCode, keyType string, input []byte) ([]byte, error) 
 	formatCode := string(data[pinBlockHexLen : pinBlockHexLen+pinFormatCodeLen])
 	account := string(data[pinBlockHexLen+pinFormatCodeLen : pinLMKFieldsLen])
 
-	pin, err := openPinBlockForLMK(cmd, key, blockHex, formatCode, account)
+	lmkID, rest, err := parseOptionalLMKID(cmd, data[pinLMKFieldsLen:])
 	if err != nil {
 		return nil, err
 	}
 
-	enc, err := LMKProviderInstance.EncryptPINUnderLMK(pin, account)
+	if len(rest) > 0 {
+		logError(cmd + ": unexpected trailing data")
+
+		return nil, errorcodes.Err15
+	}
+
+	isKB, effLMKID, err := validateLMKContext(cmd, lmkID, pinKey)
+	if err != nil {
+		return nil, err
+	}
+
+	pin, err := openPinBlockForLMK(cmd, pinKey.ClearKey, blockHex, formatCode, account)
+	if err != nil {
+		return nil, err
+	}
+
+	var enc string
+	if isKB {
+		enc, err = LMKProviderInstance.EncryptPINUnderKeyBlockLMK(pin, account, effLMKID)
+	} else {
+		enc, err = LMKProviderInstance.EncryptPINUnderLMK(pin, account)
+	}
+
 	if err != nil {
 		logError(cmd + ": PIN encryption under the LMK failed")
 

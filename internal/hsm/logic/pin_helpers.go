@@ -23,46 +23,6 @@ const (
 	visaOldPinUDKLen  = visaOldPinLen + visaUDKLen
 )
 
-// readTaggedLMKKey parses a scheme-prefixed variant-LMK key ('U', 'T', or 'X'),
-// decrypts it under LMK using keyType, and returns the clear key and remaining input.
-func readTaggedLMKKey(cmd string, data []byte, keyType string) ([]byte, []byte, error) {
-	if len(data) < 1 {
-		logError(cmd + ": missing key scheme")
-
-		return nil, nil, errorcodes.Err15
-	}
-
-	scheme := data[0]
-	if scheme != 'U' && scheme != 'T' && scheme != 'X' {
-		logError(cmd + ": invalid key scheme")
-
-		return nil, nil, errorcodes.Err15
-	}
-
-	hexLen := getKeyLength(scheme) * hexDigitsPerByte
-	if len(data) < 1+hexLen {
-		logError(cmd + ": insufficient data for key")
-
-		return nil, nil, errorcodes.Err15
-	}
-
-	encBytes, err := hex.DecodeString(string(data[1 : 1+hexLen]))
-	if err != nil {
-		logError(cmd + ": invalid key hex format")
-
-		return nil, nil, errorcodes.Err15
-	}
-
-	clearKey, err := LMKProviderInstance.DecryptUnderLMK(encBytes, keyType, scheme)
-	if err != nil {
-		logError(cmd + ": failed to decrypt key under LMK")
-
-		return nil, nil, errorcodes.Err68
-	}
-
-	return clearKey, data[1+hexLen:], nil
-}
-
 // cryptPinBlock encrypts or decrypts a single 8-byte PIN block under clearKey using 3DES.
 func cryptPinBlock(clearKey, block []byte, encrypt bool) ([]byte, error) {
 	if len(block) != pinBlockByteLen {
