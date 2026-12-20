@@ -4,6 +4,13 @@ import (
 	"sync/atomic"
 )
 
+const (
+	// lmkKindVariant identifies a registered Variant LMK returned by LMKTypeForID.
+	lmkKindVariant byte = 'V'
+	// lmkKindKeyBlock identifies a registered Key-Block LMK returned by LMKTypeForID.
+	lmkKindKeyBlock byte = 'K'
+)
+
 var (
 	lmkProviderPtr atomic.Pointer[LMKProvider]
 	// LMKProviderInstance provides thread-safe access to the active LMKProvider.
@@ -24,6 +31,12 @@ type LMKProvider struct {
 	// errorcodes.HSMError on failure.
 	EncryptPINUnderLMK func(pin, account string) (string, error)
 	DecryptPINUnderLMK func(enc, account string) (string, error)
+	// Key-Block LMK host operations (Thales 'S' format & 'J' + 32H AES PIN under LMK).
+	WrapLMKKeyBlock            func(headerTemplate, clearKey []byte, lmkID string) ([]byte, error)
+	UnwrapLMKKeyBlock          func(keyBlock []byte, lmkID string) ([]byte, []byte, error)
+	EncryptPINUnderKeyBlockLMK func(pin, account, lmkID string) (string, error)
+	DecryptPINUnderKeyBlockLMK func(enc, account, lmkID string) (string, error)
+	LMKTypeForID               func(lmkID string) (byte, error)
 }
 
 type lmkProviderProxy struct{}
@@ -33,6 +46,7 @@ func (lmkProviderProxy) EncryptUnderLMK(plainKey []byte, keyType string, schemeT
 	if p.EncryptUnderLMK != nil {
 		return p.EncryptUnderLMK(plainKey, keyType, schemeTag)
 	}
+
 	return encryptUnderLMK(plainKey, keyType, schemeTag)
 }
 
@@ -41,6 +55,7 @@ func (lmkProviderProxy) DecryptUnderLMK(encryptedKey []byte, keyType string, sch
 	if p.DecryptUnderLMK != nil {
 		return p.DecryptUnderLMK(encryptedKey, keyType, schemeTag)
 	}
+
 	return decryptUnderLMK(encryptedKey, keyType, schemeTag)
 }
 
@@ -49,6 +64,7 @@ func (lmkProviderProxy) RandomKey(length int) ([]byte, error) {
 	if p.RandomKey != nil {
 		return p.RandomKey(length)
 	}
+
 	return randomKey(length)
 }
 
@@ -79,20 +95,58 @@ func (lmkProviderProxy) DecryptPINUnderLMK(enc, account string) (string, error) 
 	return decryptPINUnderLMK(enc, account)
 }
 
+func (lmkProviderProxy) WrapLMKKeyBlock(headerTemplate, clearKey []byte, lmkID string) ([]byte, error) {
+	p := GetLMKProvider()
+	if p.WrapLMKKeyBlock != nil {
+		return p.WrapLMKKeyBlock(headerTemplate, clearKey, lmkID)
+	}
+
+	return wrapLMKKeyBlock(headerTemplate, clearKey, lmkID)
+}
+
+func (lmkProviderProxy) UnwrapLMKKeyBlock(keyBlock []byte, lmkID string) ([]byte, []byte, error) {
+	p := GetLMKProvider()
+	if p.UnwrapLMKKeyBlock != nil {
+		return p.UnwrapLMKKeyBlock(keyBlock, lmkID)
+	}
+
+	return unwrapLMKKeyBlock(keyBlock, lmkID)
+}
+
+func (lmkProviderProxy) EncryptPINUnderKeyBlockLMK(pin, account, lmkID string) (string, error) {
+	p := GetLMKProvider()
+	if p.EncryptPINUnderKeyBlockLMK != nil {
+		return p.EncryptPINUnderKeyBlockLMK(pin, account, lmkID)
+	}
+
+	return encryptPINUnderKeyBlockLMK(pin, account, lmkID)
+}
+
+func (lmkProviderProxy) DecryptPINUnderKeyBlockLMK(enc, account, lmkID string) (string, error) {
+	p := GetLMKProvider()
+	if p.DecryptPINUnderKeyBlockLMK != nil {
+		return p.DecryptPINUnderKeyBlockLMK(enc, account, lmkID)
+	}
+
+	return decryptPINUnderKeyBlockLMK(enc, account, lmkID)
+}
+
+func (lmkProviderProxy) LMKTypeForID(lmkID string) (byte, error) {
+	p := GetLMKProvider()
+	if p.LMKTypeForID != nil {
+		return p.LMKTypeForID(lmkID)
+	}
+
+	return lmkTypeForID(lmkID)
+}
+
 func GetLMKProvider() LMKProvider {
 	p := lmkProviderPtr.Load()
 	if p != nil {
 		return *p
 	}
-	return LMKProvider{
-		EncryptUnderLMK: encryptUnderLMK,
-		DecryptUnderLMK: decryptUnderLMK,
-		RandomKey:       randomKey,
-		FirmwareVersion: firmwareVersion,
 
-		EncryptPINUnderLMK: encryptPINUnderLMK,
-		DecryptPINUnderLMK: decryptPINUnderLMK,
-	}
+	return defaultLMKProvider()
 }
 
 func SetLMKProvider(p LMKProvider) {
@@ -100,13 +154,21 @@ func SetLMKProvider(p LMKProvider) {
 }
 
 func SetDefaultLMKProvider() {
-	SetLMKProvider(LMKProvider{
-		EncryptUnderLMK: encryptUnderLMK,
-		DecryptUnderLMK: decryptUnderLMK,
-		RandomKey:       randomKey,
-		FirmwareVersion: firmwareVersion,
+	SetLMKProvider(defaultLMKProvider())
+}
 
-		EncryptPINUnderLMK: encryptPINUnderLMK,
-		DecryptPINUnderLMK: decryptPINUnderLMK,
-	})
+func defaultLMKProvider() LMKProvider {
+	return LMKProvider{
+		EncryptUnderLMK:            encryptUnderLMK,
+		DecryptUnderLMK:            decryptUnderLMK,
+		RandomKey:                  randomKey,
+		FirmwareVersion:            firmwareVersion,
+		EncryptPINUnderLMK:         encryptPINUnderLMK,
+		DecryptPINUnderLMK:         decryptPINUnderLMK,
+		WrapLMKKeyBlock:            wrapLMKKeyBlock,
+		UnwrapLMKKeyBlock:          unwrapLMKKeyBlock,
+		EncryptPINUnderKeyBlockLMK: encryptPINUnderKeyBlockLMK,
+		DecryptPINUnderKeyBlockLMK: decryptPINUnderKeyBlockLMK,
+		LMKTypeForID:               lmkTypeForID,
+	}
 }
