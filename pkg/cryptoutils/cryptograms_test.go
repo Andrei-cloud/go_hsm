@@ -3,6 +3,7 @@ package cryptoutils
 import (
 	"bytes"
 	"encoding/hex"
+	"errors"
 	"testing"
 )
 
@@ -335,6 +336,116 @@ func TestGenerateARQC22(t *testing.T) {
 
 			if !bytes.Equal(got[:len(tt.wantARQC)/2], rawARQC) {
 				t.Errorf("GenerateARQC22() = %x; want %s", got[:len(tt.wantARQC)/2], tt.wantARQC)
+			}
+		})
+	}
+}
+
+func mustDecodeHex(t *testing.T, hexStr string) []byte {
+	t.Helper()
+
+	raw, err := hex.DecodeString(hexStr)
+	if err != nil {
+		t.Fatalf("hex.DecodeString(%q) error = %v", hexStr, err)
+	}
+
+	return raw
+}
+
+func TestGenerateARQCMChip(t *testing.T) {
+	t.Parallel()
+
+	// Independent vectors verified against paymentcardtools.com/arqc-calculators/mchip (CVN 16 / 0x10).
+	tests := []struct {
+		name      string
+		issMKAC   string
+		data      string
+		atc       string
+		un        string
+		pan       string
+		psn       string
+		wantARQC  string
+		wantErrIs error
+	}{
+		{
+			name:     "mchip cvn16 vector 1 (14-digit PAN)",
+			issMKAC:  "0123456789ABCDEFFEDCBA9876543210",
+			data:     "000000001000000000000000036800000000000368261212001234567839000001A0000322000080",
+			atc:      "0001",
+			un:       "12345678",
+			pan:      "41432900179344",
+			psn:      "01",
+			wantARQC: "A2B9E055CBFC3383",
+		},
+		{
+			name:     "mchip cvn16 vector 1 (16-digit zero-padded PAN)",
+			issMKAC:  "0123456789ABCDEFFEDCBA9876543210",
+			data:     "000000001000000000000000036800000000000368261212001234567839000001A0000322000080",
+			atc:      "0001",
+			un:       "12345678",
+			pan:      "0041432900179344",
+			psn:      "01",
+			wantARQC: "A2B9E055CBFC3383",
+		},
+		{
+			name:     "mchip cvn16 vector 2 (different ATC and UN)",
+			issMKAC:  "0123456789ABCDEFFEDCBA9876543210",
+			data:     "00000000100000000000000003680000000000036826121200DEADBEEF39000042A0000322000080",
+			atc:      "0042",
+			un:       "DEADBEEF",
+			pan:      "41432900179344",
+			psn:      "01",
+			wantARQC: "BCB90A0904D6B364",
+		},
+		{
+			name:      "invalid ATC length",
+			issMKAC:   "0123456789ABCDEFFEDCBA9876543210",
+			data:      "0000000010000000",
+			atc:       "01",
+			un:        "12345678",
+			pan:       "41432900179344",
+			psn:       "01",
+			wantErrIs: errInvalidATCLength,
+		},
+		{
+			name:      "invalid UN length",
+			issMKAC:   "0123456789ABCDEFFEDCBA9876543210",
+			data:      "0000000010000000",
+			atc:       "0001",
+			un:        "1234",
+			pan:       "41432900179344",
+			psn:       "01",
+			wantErrIs: errInvalidUNLength,
+		},
+	}
+
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			got, err := GenerateARQCMChip(
+				mustDecodeHex(t, testCase.issMKAC),
+				mustDecodeHex(t, testCase.data),
+				mustDecodeHex(t, testCase.atc),
+				mustDecodeHex(t, testCase.un),
+				testCase.pan,
+				testCase.psn,
+			)
+			if testCase.wantErrIs != nil {
+				if !errors.Is(err, testCase.wantErrIs) {
+					t.Fatalf("GenerateARQCMChip() error = %v; want %v", err, testCase.wantErrIs)
+				}
+
+				return
+			}
+
+			if err != nil {
+				t.Fatalf("GenerateARQCMChip() unexpected error = %v", err)
+			}
+
+			wantARQC := mustDecodeHex(t, testCase.wantARQC)
+			if !bytes.Equal(got, wantARQC) {
+				t.Errorf("GenerateARQCMChip() = %X; want %s", got, testCase.wantARQC)
 			}
 		})
 	}

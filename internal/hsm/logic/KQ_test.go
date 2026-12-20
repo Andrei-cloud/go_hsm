@@ -59,9 +59,9 @@ func TestExecuteKQ(t *testing.T) {
 			expectedErr: errorcodes.Err15,
 		},
 		{
-			name: "Unsupported scheme 1",
+			name: "Unsupported scheme 2",
 			inputFunc: func() []byte {
-				input := []byte("01")
+				input := []byte("02")
 				input = append(input, []byte(validMKACHex)...)
 				input = append(input, validPANPSN...)
 				input = append(input, validATC...)
@@ -107,6 +107,22 @@ func TestExecuteKQ(t *testing.T) {
 				return input
 			},
 			expectedErr: errorcodes.Err15,
+		},
+		{
+			name: "Invalid MK-AC parity",
+			inputFunc: func() []byte {
+				input := []byte("0000000000000000000000000000000000")
+				input = append(input, validPANPSN...)
+				input = append(input, validATC...)
+				input = append(input, validUN...)
+				input = append(input, []byte(validTxnDataLen)...)
+				input = append(input, validTxnData...)
+				input = append(input, []byte(validDelimiter)...)
+				input = append(input, validARQC...)
+
+				return input
+			},
+			expectedErr: errorcodes.Err10,
 		},
 		{
 			name: "MK-AC too short",

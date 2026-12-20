@@ -9,6 +9,11 @@ import (
 	"github.com/andrei-cloud/go_hsm/pkg/cryptoutils"
 )
 
+const (
+	kqSchemeVisaCVN10       byte = 0
+	kqSchemeMastercardMChip byte = 1
+)
+
 type kqInput struct {
 	mode            byte
 	scheme          byte
@@ -45,7 +50,10 @@ func parseModeAndScheme(input []byte) (mode, scheme byte, err error) {
 	}
 
 	scheme = input[1] - '0'
-	if scheme != 0 {
+	// Supported payShield KQ Scheme IDs:
+	//   0 = Visa VIS (CVN 10 / 17, Option A UDK)
+	//   1 = Mastercard M/Chip (CVN 0x10 / 0x11, Option A UDK + Mastercard Proprietary SKD).
+	if scheme > kqSchemeMastercardMChip {
 		return 0, 0, errorcodes.Err68
 	}
 
@@ -230,12 +238,32 @@ func verifyARQC(data *kqInput) error {
 	pan := fmt.Sprintf("%x", data.panPsn[:7])
 	psn := fmt.Sprintf("%02x", data.panPsn[7])
 
-	calculatedARQC, err := cryptoutils.GenerateARQC10(
-		data.clearMKAC,
-		data.transactionData,
-		pan,
-		psn,
+	var (
+		calculatedARQC []byte
+		err            error
 	)
+
+	switch data.scheme {
+	case kqSchemeVisaCVN10:
+		calculatedARQC, err = cryptoutils.GenerateARQC10(
+			data.clearMKAC,
+			data.transactionData,
+			pan,
+			psn,
+		)
+	case kqSchemeMastercardMChip:
+		calculatedARQC, err = cryptoutils.GenerateARQCMChip(
+			data.clearMKAC,
+			data.transactionData,
+			data.atc,
+			data.un,
+			pan,
+			psn,
+		)
+	default:
+		return errorcodes.Err68
+	}
+
 	if err != nil {
 		return errorcodes.Err42
 	}
@@ -247,6 +275,9 @@ func verifyARQC(data *kqInput) error {
 	return nil
 }
 
+// generateARPC computes an ARPC (Method 1) under the Option A UDK.
+// Both Visa CVN 10 (scheme 0) and Mastercard M/Chip CVN 0x10/0x11 with
+// Mastercard Proprietary SKD (scheme 1) use the Option A UDK for ARPC Method 1.
 func generateARPC(data *kqInput) ([]byte, error) {
 	pan := fmt.Sprintf("%x", data.panPsn[:7])
 	psn := fmt.Sprintf("%02x", data.panPsn[7])
