@@ -3,10 +3,8 @@
 package logic
 
 import (
-	"errors"
 	"io"
 
-	"github.com/andrei-cloud/go_hsm/pkg/hsmplugin"
 	"github.com/andrei-cloud/go_hsm/pkg/pinblock"
 	"github.com/moov-io/tr31/pkg/tr31"
 )
@@ -42,22 +40,6 @@ func (hostRandReader) Read(p []byte) (int, error) {
 }
 
 var _ io.Reader = hostRandReader{}
-
-// randomBytes asks the host for length bytes from its CSPRNG, with no key
-// length rule and no DES parity applied.
-func randomBytes(length int) ([]byte, error) {
-	buf := wasmRandomBytes(uint32(length))
-	if buf == 0 {
-		return nil, errors.New("failed to read random bytes")
-	}
-
-	b := hsmplugin.Buffer(buf).ToBytes()
-	if len(b) != length {
-		return nil, errors.New("random bytes length mismatch")
-	}
-
-	return b, nil
-}
 
 func init() {
 	pinblock.Rand = hostRandReader{}

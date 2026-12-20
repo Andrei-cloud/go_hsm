@@ -7,18 +7,12 @@ import (
 	"github.com/andrei-cloud/go_hsm/pkg/cryptoutils"
 )
 
-// ExecuteBK generates an IBM 3624 PIN offset for a PIN block under a ZPK or TPK.
-//
-// Request: key type (3N: 001 ZPK, 002 TPK), that key, the PVK (each 16H, 'U' + 32H or
-// 'T' + 48H under the LMK), PIN block (16H), format code (2N), check length (2N),
-// account number (12N), decimalisation table (16N) and PIN validation data (12A, a
-// single 'N' marks where the account's last five digits go), optionally followed by
-// '%' + LMK identifier (2N).
-// Response: "BL00" + offset (12H: one digit per PIN digit, right-padded with 'F').
+// ExecuteBK generates an IBM 3624 PIN offset for a PIN block under a ZPK or TPK,
+// supporting both Variant LMK (key type 001/002) and Key Block LMK (key type FFF or 001/002 with 'S' blocks).
 func ExecuteBK(input []byte) ([]byte, error) {
 	logInfo("BK: Starting IBM 3624 offset generation.")
 
-	key, pvk, data, err := readBKKeys(input)
+	pinKey, pvkKey, data, err := readBKKeys(input)
 	if err != nil {
 		return nil, err
 	}
@@ -37,11 +31,16 @@ func ExecuteBK(input []byte) ([]byte, error) {
 		return nil, err
 	}
 
-	if err := skipIBMLMKID("BK", rest); err != nil {
+	lmkID, err := readIBMLMKID("BK", rest)
+	if err != nil {
 		return nil, err
 	}
 
-	pin, err := openIBMPin("BK", key, blockHex, formatCode, fields.account)
+	if _, _, err := validateLMKContext("BK", lmkID, pinKey, pvkKey); err != nil {
+		return nil, err
+	}
+
+	pin, err := openIBMPin("BK", pinKey.ClearKey, blockHex, formatCode, fields.account)
 	if err != nil {
 		return nil, err
 	}
@@ -52,7 +51,7 @@ func ExecuteBK(input []byte) ([]byte, error) {
 		return nil, errorcodes.Err24
 	}
 
-	natural, err := ibmIntermediate("BK", pvk, fields)
+	natural, err := ibmIntermediate("BK", pvkKey.ClearKey, fields)
 	if err != nil {
 		return nil, err
 	}
@@ -67,31 +66,74 @@ func ExecuteBK(input []byte) ([]byte, error) {
 	return append([]byte("BL00"), offset+strings.Repeat("F", ibmOffsetLen-len(offset))...), nil
 }
 
-// readBKKeys reads BK's key type (001 ZPK or 002 TPK), that key and the PVK, and
-// returns both clear keys and what follows.
-func readBKKeys(input []byte) ([]byte, []byte, []byte, error) {
+// readBKKeys reads BK's key type (001 ZPK, 002 TPK, or FFF for key-block LMK),
+// the PIN key, and the PVK, returning both unwrapped keys and what follows.
+func readBKKeys(input []byte) (UnwrappedLMKKey, UnwrappedLMKKey, []byte, error) {
 	if len(input) < keyTypeLength {
 		logError("BK: missing key type")
 
-		return nil, nil, nil, errorcodes.Err15
+		return UnwrappedLMKKey{}, UnwrappedLMKKey{}, nil, errorcodes.Err15
 	}
 
 	keyType := string(input[:keyTypeLength])
-	if keyType != zpkKeyType && keyType != tpkKeyType {
+
+	pinKeyPolicy, pvkVariantType, err := bkKeyPolicies(keyType)
+	if err != nil {
+		return UnwrappedLMKKey{}, UnwrappedLMKKey{}, nil, err
+	}
+
+	pinKey, data, err := readLMKKey("BK", "PIN key", input[keyTypeLength:], pinKeyPolicy, "")
+	if err != nil {
+		return UnwrappedLMKKey{}, UnwrappedLMKKey{}, nil, err
+	}
+
+	pvkPolicy := LMKKeyPolicy{
+		VariantKeyType: pvkVariantType,
+		AllowedUsages:  []string{"V0", "V1"},
+		AllowedAlgs:    "DT",
+		AllowedModes:   "BCG",
+		ParityErr:      errorcodes.Err11,
+		AllowPlain16H:  true,
+	}
+
+	pvkKey, data, err := readLMKKey("BK", "PVK", data, pvkPolicy, "")
+	if err != nil {
+		return UnwrappedLMKKey{}, UnwrappedLMKKey{}, nil, err
+	}
+
+	return pinKey, pvkKey, data, nil
+}
+
+func bkKeyPolicies(keyType string) (LMKKeyPolicy, string, error) {
+	switch keyType {
+	case zpkKeyType:
+		return LMKKeyPolicy{
+			VariantKeyType: zpkKeyType,
+			AllowedUsages:  []string{"P0", "72"},
+			AllowedAlgs:    "DT",
+			AllowedModes:   "BD",
+			ParityErr:      errorcodes.Err10,
+			AllowPlain16H:  true,
+		}, pvkKeyType, nil
+	case tpkKeyType:
+		return LMKKeyPolicy{
+			VariantKeyType: tpkKeyType,
+			AllowedUsages:  []string{"P0", "71"},
+			AllowedAlgs:    "DT",
+			AllowedModes:   "BD",
+			ParityErr:      errorcodes.Err10,
+			AllowPlain16H:  true,
+		}, pvkKeyType, nil
+	case kbKeyTypeKeyBlock:
+		return LMKKeyPolicy{
+			AllowedUsages: []string{"P0", "71", "72"},
+			AllowedAlgs:   "DT",
+			AllowedModes:  "BD",
+			ParityErr:     errorcodes.Err10,
+		}, "", nil
+	default:
 		logError("BK: invalid key type " + keyType)
 
-		return nil, nil, nil, errorcodes.Err15
+		return LMKKeyPolicy{}, "", errorcodes.Err15
 	}
-
-	key, data, err := readLMKKeyChecked("BK", "PIN key", input[keyTypeLength:], keyType, errorcodes.Err10)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-
-	pvk, data, err := readLMKKeyChecked("BK", "PVK", data, pvkKeyType, errorcodes.Err11)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-
-	return key, pvk, data, nil
 }

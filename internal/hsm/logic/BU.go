@@ -2,8 +2,6 @@
 package logic
 
 import (
-	"encoding/hex"
-	"errors"
 	"fmt"
 	"slices"
 
@@ -11,15 +9,22 @@ import (
 	"github.com/andrei-cloud/go_hsm/pkg/cryptoutils"
 )
 
-// ExecuteBU processes the BU payload and returns response bytes.
-// BU command generates a Key Check Value for a provided key.
-// Format: KeyTypeCode(2) + KeyLengthFlag(1) + Key.
+const (
+	buMinInputLen   = 3
+	buDefaultKCVLen = 16
+	buShortKCVLen   = 6
+)
+
+// ExecuteBU processes the BU (Generate a Key Check Value) command under Variant LMK or Key Block LMK.
+//
+// Request: KeyTypeCode(2H: "00"-"9E" variant or "FF" key block) + KeyLengthFlag(1N) + Key
+// [+ ';'<Reserved(1N)><KCVType(1N: '0'=16H, '1'=6H)>] [+ '%'<LMKID(2N)>].
+// Response: "BV00" + KCV (16H or 6H).
 func ExecuteBU(input []byte) ([]byte, error) {
-	if len(input) < 3 {
+	if len(input) < buMinInputLen {
 		return nil, errorcodes.Err15
 	}
 
-	// Parse input fields
 	keyTypeCode := string(input[0:2])
 	keyLengthFlag := input[2]
 	remainder := input[3:]
@@ -31,72 +36,158 @@ func ExecuteBU(input []byte) ([]byte, error) {
 		),
 	)
 
-	// ketypecode - '00' – '9E': this field indicates a 2-digit Key Type Code
-	// (identical to the regular 3-digit Key Type Code but without the
-	// middle digit) need to be converted to a 3-digit Key Type Code
-	// by inserting a '0' in the middle.
-	if keyTypeCode[0] < '0' || keyTypeCode[0] > '9' ||
-		keyTypeCode[1] < '0' || keyTypeCode[1] > 'D' {
-		logError("BU: Invalid key type code")
-		return nil, errorcodes.Err26
+	if keyTypeCode == kbKeyTypeCodeBU {
+		return executeBUKeyBlock(keyLengthFlag, remainder)
 	}
-	keyType := fmt.Sprintf("%c0%c", keyTypeCode[0], keyTypeCode[1])
-	logDebug(fmt.Sprintf("BU: Converted key type: %s", keyType))
 
-	// For U scheme, expect key length of 33 (flag + 32 hex chars)
-	if len(remainder) < 33 {
+	return executeBUVariant(keyTypeCode, remainder)
+}
+
+func executeBUKeyBlock(keyLengthFlag byte, remainder []byte) ([]byte, error) {
+	if keyLengthFlag < '0' || keyLengthFlag > '5' {
+		logError("BU: Invalid key length flag")
+
+		return nil, errorcodes.Err05
+	}
+
+	policy := LMKKeyPolicy{
+		AllowedAlgs: "DTA",
+		ParityErr:   errorcodes.Err01,
+	}
+
+	key, tail, err := readLMKKey("BU", "key block", remainder, policy, "")
+	if err != nil {
+		return nil, err
+	}
+
+	kcvLen, lmkID, err := parseBUTail(tail)
+	if err != nil {
+		return nil, err
+	}
+
+	if _, _, err := validateLMKContext("BU", lmkID, key); err != nil {
+		return nil, err
+	}
+
+	kcv, err := calculateBUKCV(key.Header.Algorithm, key.ClearKey, kcvLen)
+	if err != nil {
+		return nil, err
+	}
+
+	return slices.Concat([]byte("BV00"), kcv), nil
+}
+
+func executeBUVariant(keyTypeCode string, remainder []byte) ([]byte, error) {
+	keyType, err := parseBUVariantKeyType(keyTypeCode)
+	if err != nil {
+		return nil, err
+	}
+
+	if len(remainder) > 0 && remainder[0] == thalesKeyBlockScheme {
+		return nil, errorcodes.ErrA1
+	}
+
+	if len(remainder) < 1+doubleKeyLength*hexDigitsPerByte {
 		logError("BU: Input data too short")
+
 		return nil, errorcodes.Err15
 	}
 
-	keyScheme := remainder[0]
-	if keyScheme != 'U' && keyScheme != 'T' {
-		return nil, errorcodes.Err26
+	policy := LMKKeyPolicy{
+		VariantKeyType: keyType,
+		ParityErr:      errorcodes.Err01,
+		BadSchemeErr:   errorcodes.Err26,
 	}
-	// Strip the key scheme flag
-	keyHex := remainder[1:]
 
-	logInfo("BU: Processing encrypted key.")
-	logDebug(fmt.Sprintf("BU: Encrypted key input (hex): %s", string(keyHex)))
-
-	// Convert encrypted key from hex to binary
-	encryptedKey, err := hex.DecodeString(string(keyHex))
+	key, tail, err := readLMKKey("BU", "key", remainder, policy, "")
 	if err != nil {
-		logError("BU: Invalid key format")
-		return nil, errors.Join(errors.New("invalid key format"), err)
+		return nil, err
 	}
 
-	logDebug(fmt.Sprintf("BU: Decoded key (hex): %s", cryptoutils.Raw2Str(encryptedKey)))
-
-	// Decrypt key under LMK
-	logInfo("BU: Decrypting key under LMK.")
-	clearKey, err := LMKProviderInstance.DecryptUnderLMK(encryptedKey, keyType, keyScheme)
+	kcvLen, lmkID, err := parseBUTail(tail)
 	if err != nil {
-		logError("BU: Failed to decrypt key under LMK")
-		return nil, errors.Join(errors.New("failed to decrypt key under lmk"), err)
+		return nil, err
 	}
 
-	logDebug(fmt.Sprintf("BU: Decrypted key (hex): %s", cryptoutils.Raw2Str(clearKey)))
-
-	// Verify key parity after decryption
-	logInfo("BU: Verifying key parity.")
-	if !cryptoutils.CheckKeyParity(clearKey) {
-		logError("BU: Key parity check failed")
-		return nil, errorcodes.Err01
+	if _, _, err := validateLMKContext("BU", lmkID, key); err != nil {
+		return nil, err
 	}
 
-	// Calculate 16-byte KCV using clear key
-	logInfo("BU: Calculating key check value.")
-	kcv, err := cryptoutils.KeyCV(cryptoutils.Raw2B(clearKey), 16)
+	kcv, err := calculateBUKCV('T', key.ClearKey, kcvLen)
+	if err != nil {
+		return nil, err
+	}
+
+	return slices.Concat([]byte("BV00"), kcv), nil
+}
+
+func parseBUVariantKeyType(keyTypeCode string) (string, error) {
+	if keyTypeCode[0] < '0' || keyTypeCode[0] > '9' ||
+		keyTypeCode[1] < '0' || keyTypeCode[1] > 'D' {
+		logError("BU: Invalid key type code")
+
+		return "", errorcodes.Err26
+	}
+
+	return fmt.Sprintf("%c0%c", keyTypeCode[0], keyTypeCode[1]), nil
+}
+
+func parseBUTail(tail []byte) (int, string, error) {
+	kcvLen := buDefaultKCVLen
+
+	if len(tail) > 0 && tail[0] == ';' {
+		if len(tail) < buMinInputLen {
+			logError("BU: incomplete KCV option fields")
+
+			return 0, "", errorcodes.Err15
+		}
+
+		switch tail[2] {
+		case '0':
+			kcvLen = buDefaultKCVLen
+		case '1':
+			kcvLen = buShortKCVLen
+		default:
+			logError("BU: invalid KCV type")
+
+			return 0, "", errorcodes.Err15
+		}
+
+		tail = tail[buMinInputLen:]
+	}
+
+	lmkID, rest, err := parseOptionalLMKID("BU", tail)
+	if err != nil {
+		return 0, "", err
+	}
+
+	if len(rest) > 0 {
+		logError("BU: unexpected trailing data")
+
+		return 0, "", errorcodes.Err15
+	}
+
+	return kcvLen, lmkID, nil
+}
+
+func calculateBUKCV(alg byte, clearKey []byte, kcvLen int) ([]byte, error) {
+	if alg == 'A' {
+		kcv, err := cryptoutils.AESKeyCV(clearKey, kcvLen)
+		if err != nil {
+			logError("BU: Failed to calculate AES KCV")
+
+			return nil, errorcodes.Err68
+		}
+
+		return kcv, nil
+	}
+
+	kcv, err := cryptoutils.KeyCV(cryptoutils.Raw2B(clearKey), kcvLen)
 	if err != nil {
 		logError("BU: Failed to calculate KCV")
-		return nil, errors.Join(errors.New("failed to calculate kcv"), err)
+
+		return nil, errorcodes.Err68
 	}
 
-	logDebug(fmt.Sprintf("BU: Calculated KCV: %s", string(kcv)))
-
-	// Format successful response
-	resp := slices.Concat([]byte("BV00"), kcv)
-
-	return resp, nil
+	return kcv, nil
 }

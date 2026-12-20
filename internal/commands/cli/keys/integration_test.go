@@ -1,9 +1,12 @@
 package keys
 
 import (
+	"bytes"
 	"encoding/hex"
+	"strings"
 	"testing"
 
+	"github.com/andrei-cloud/go_hsm/internal/hsm"
 	"github.com/andrei-cloud/go_hsm/pkg/keyblocklmk"
 )
 
@@ -283,4 +286,62 @@ func mustDecodeHex(t *testing.T, s string) []byte {
 	}
 
 	return b
+}
+
+func TestCheckKeyBlockCommandResolvesHeaderLMKID(t *testing.T) {
+	t.Parallel()
+
+	reg, err := hsm.NewDefaultLMKRegistry()
+	if err != nil {
+		t.Fatalf("NewDefaultLMKRegistry: %v", err)
+	}
+
+	engine, found := reg.Lookup(hsm.DefaultKeyBlockLMKID)
+	if !found {
+		t.Fatalf("missing default key-block LMK %s", hsm.DefaultKeyBlockLMKID)
+	}
+
+	kbProvider, isKB := engine.(hsm.KeyBlockLMKProvider)
+	if !isKB {
+		t.Fatalf("engine is not KeyBlockLMKProvider")
+	}
+
+	clearKey := mustDecodeHex(t, "0123456789ABCDEFFEDCBA9876543210")
+
+	wrapped, err := kbProvider.WrapWithHeader(keyblocklmk.Header{
+		Version:       keyblocklmk.VersionAES,
+		KeyUsage:      "72",
+		Algorithm:     'T',
+		ModeOfUse:     'B',
+		KeyVersionNum: "00",
+		Exportability: 'E',
+	}, clearKey)
+	if err != nil {
+		t.Fatalf("WrapWithHeader: %v", err)
+	}
+
+	// Verify header bytes 14-15 carry LMK ID "01".
+	if gotID := string(wrapped[15:17]); gotID != "01" {
+		t.Fatalf("wrapped key block LMK ID = %q, want 01", gotID)
+	}
+
+	cmd := newCheckKeyCommand()
+
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	cmd.SetArgs([]string{"--keyblock", string(wrapped)})
+
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("keys check --keyblock error: %v", err)
+	}
+
+	output := out.String()
+	if !strings.Contains(output, "Key block validated.") {
+		t.Fatalf("expected validated output, got:\n%s", output)
+	}
+
+	if !strings.Contains(output, "Clear Key: 0123456789ABCDEFFEDCBA9876543210") {
+		t.Fatalf("expected clear key in output, got:\n%s", output)
+	}
 }

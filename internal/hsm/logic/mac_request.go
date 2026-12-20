@@ -23,28 +23,29 @@ const (
 // macRequest is the common head of the M6 (generate MAC) and M8 (verify MAC)
 // commands, parsed and with the MAC key decrypted.
 type macRequest struct {
-	macBytes  int    // MAC size in bytes: 4 (8 hex) or 8 (16 hex)
-	algorithm byte   // '1' ISO/IEC 9797-1 algorithm 1, '3' algorithm 3
-	format    byte   // '0' binary, '1' hex
-	padding   byte   // '0' none, '1' method 1, '2' method 2
-	keyType   string // '003' TAK, '008' ZAK
-	key       []byte // clear MAC key
-	message   []byte // padded message
-	rest      []byte // input after the message block
+	macBytes  int             // MAC size in bytes: 4 (8 hex) or 8 (16 hex)
+	algorithm byte            // '1' ISO/IEC 9797-1 algorithm 1, '3' algorithm 3
+	format    byte            // '0' binary, '1' hex
+	padding   byte            // '0' none, '1' method 1, '2' method 2
+	keyType   string          // '003' TAK, '008' ZAK, or 'FFF' key block
+	lmkKey    UnwrappedLMKKey // unwrapped MAC key metadata and clear bytes
+	key       []byte          // clear MAC key
+	message   []byte          // padded message
+	rest      []byte          // input after the message block
 }
 
 // parseMACRequest reads, in order: mode flag (1N), input format flag (1N),
-// MAC size (1N), MAC algorithm (1N), padding method (1N), key type (3H),
-// MAC key under LMK, message length (4H, bytes of the message block as sent)
-// and the message block. Only mode 0, a message in a single block, is
-// supported.
-func parseMACRequest(cmd string, input []byte) (*macRequest, error) {
+// MAC size (1N), MAC algorithm (1N), padding method (1N), key type (3H or FFF),
+// MAC key under LMK (variant or Thales 'S' key block), message length (4H,
+// bytes of the message block as sent) and the message block. Only mode 0, a
+// message in a single block, is supported.
+func parseMACRequest(cmd, allowedModes string, input []byte) (*macRequest, error) {
 	req, err := parseMACFlags(cmd, input)
 	if err != nil {
 		return nil, err
 	}
 
-	data, err := req.readKey(cmd, input[macHeadLength:])
+	data, err := req.readKey(cmd, allowedModes, input[macHeadLength:])
 	if err != nil {
 		return nil, err
 	}
@@ -60,41 +61,44 @@ func parseMACRequest(cmd string, input []byte) (*macRequest, error) {
 func parseMACFlags(cmd string, input []byte) (*macRequest, error) {
 	if len(input) < macHeadLength {
 		logError(cmd + ": input too short")
+
 		return nil, errorcodes.Err15
 	}
 
 	req := &macRequest{
-		macBytes:  0,
 		algorithm: input[3],
 		format:    input[1],
 		padding:   input[4],
 		keyType:   string(input[5:8]),
-		key:       nil,
-		message:   nil,
-		rest:      nil,
 	}
 
 	switch {
 	case input[0] != '0':
 		logError(cmd + ": only mode 0 (single block) is supported")
+
 		return nil, errorcodes.Err02
 	case req.format != '0' && req.format != '1':
 		logError(cmd + ": invalid input format flag")
+
 		return nil, errorcodes.Err03
 	case req.algorithm != '1' && req.algorithm != '3':
 		logError(cmd + ": invalid MAC algorithm")
+
 		return nil, errorcodes.Err04
 	case req.padding != '0' && req.padding != '1' && req.padding != '2':
 		logError(cmd + ": invalid padding method")
+
 		return nil, errorcodes.Err09
-	case req.keyType != "003" && req.keyType != "008": // TAK and ZAK are the MAC keys
+	case req.keyType != "003" && req.keyType != "008" && req.keyType != kbKeyTypeKeyBlock:
 		logError(cmd + ": invalid key type")
+
 		return nil, errorcodes.Err05
 	}
 
 	size, err := macSizeOf(input[2])
 	if err != nil {
 		logError(cmd + ": invalid MAC size")
+
 		return nil, err
 	}
 
@@ -115,26 +119,38 @@ func macSizeOf(flag byte) (int, error) {
 	return 0, errorcodes.Err15
 }
 
-// readKey reads and decrypts the MAC key, and returns what follows it.
-func (r *macRequest) readKey(cmd string, data []byte) ([]byte, error) {
-	scheme, encryptedKey, rest, err := readKeyUnderLMK(data)
+func macAllowedUsages(algorithm byte) []string {
+	if algorithm == '1' {
+		return []string{"M0", "M1"}
+	}
+
+	return []string{"M0", "M3"}
+}
+
+// readKey reads and decrypts the MAC key (Variant LMK or Thales 'S' key block),
+// and returns what follows it.
+func (r *macRequest) readKey(cmd, allowedModes string, data []byte) ([]byte, error) {
+	variantKeyType := r.keyType
+	if variantKeyType == kbKeyTypeKeyBlock {
+		variantKeyType = ""
+	}
+
+	policy := LMKKeyPolicy{
+		VariantKeyType: variantKeyType,
+		AllowedUsages:  macAllowedUsages(r.algorithm),
+		AllowedAlgs:    "DT",
+		AllowedModes:   allowedModes,
+		ParityErr:      errorcodes.Err10,
+		AllowPlain16H:  variantKeyType != "",
+	}
+
+	lmkKey, rest, err := readLMKKey(cmd, "MAC key", data, policy, "")
 	if err != nil {
-		logError(cmd + ": invalid MAC key")
 		return nil, err
 	}
 
-	clearKey, err := LMKProviderInstance.DecryptUnderLMK(encryptedKey, r.keyType, scheme)
-	if err != nil {
-		logError(cmd + ": MAC key decryption failed")
-		return nil, errorcodes.Err68
-	}
-
-	if !cryptoutils.CheckKeyParity(clearKey) {
-		logError(cmd + ": MAC key parity error")
-		return nil, errorcodes.Err10
-	}
-
-	r.key = clearKey
+	r.lmkKey = lmkKey
+	r.key = lmkKey.ClearKey
 
 	return rest, nil
 }

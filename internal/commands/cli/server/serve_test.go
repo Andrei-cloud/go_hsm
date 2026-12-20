@@ -405,3 +405,36 @@ func TestRunServeInvalidHeaderLengthFailsFast(t *testing.T) {
 		})
 	}
 }
+
+func TestBuildHSMInstanceWithCustomKeyBlockLMKs(t *testing.T) {
+	var cfg config.Config
+
+	cfg.LMK.KeyBlocks = map[string]string{
+		"02": "FEDCBA9876543210FEDCBA9876543210FEDCBA9876543210FEDCBA9876543210",
+	}
+
+	inst, err := buildHSMInstance(&cfg)
+	if err != nil {
+		t.Fatalf("buildHSMInstance() error = %v", err)
+	}
+
+	lmkType, found02 := inst.LMKType("02")
+	if !found02 || lmkType != hsm.LMKTypeKeyBlock {
+		t.Fatalf("LMKType(02) = (%v, %v), want LMKTypeKeyBlock", lmkType, found02)
+	}
+
+	lmkType01, found01 := inst.LMKType("01")
+	if !found01 || lmkType01 != hsm.LMKTypeKeyBlock {
+		t.Fatalf("LMKType(01) = (%v, %v), want LMKTypeKeyBlock", lmkType01, found01)
+	}
+
+	lmkType00, found00 := inst.LMKType("00")
+	if !found00 || lmkType00 != hsm.LMKTypeVariant {
+		t.Fatalf("LMKType(00) = (%v, %v), want LMKTypeVariant", lmkType00, found00)
+	}
+
+	cfg.LMK.KeyBlocks = map[string]string{"00": "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"}
+	if _, err := buildHSMInstance(&cfg); !errors.Is(err, config.ErrInvalidLMKID) {
+		t.Fatalf("buildHSMInstance(reserved 00) error = %v, want ErrInvalidLMKID", err)
+	}
+}

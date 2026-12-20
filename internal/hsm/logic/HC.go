@@ -1,137 +1,236 @@
 package logic
 
 import (
-	"crypto/des"
-	"encoding/hex"
 	"fmt"
 
 	"github.com/andrei-cloud/go_hsm/internal/errorcodes"
 	"github.com/andrei-cloud/go_hsm/pkg/cryptoutils"
 )
 
-// ExecuteHC generates a TMK, TPK or PVK Variant LMK key, ignoring PCI compliance enforcement.
+const hcMinInputLen = 16
+
+type hcOptions struct {
+	tmkScheme byte
+	lmkScheme byte
+	lmkID     string
+	kbAttrs   *KeyBlockAttributes
+}
+
+// ExecuteHC generates a TMK, TPK or PVK encrypted under the supplied TMK and under the LMK
+// (supporting both Variant LMK and Thales Key Block LMK 'S').
 func ExecuteHC(input []byte) ([]byte, error) {
 	logInfo("HC: starting key generation")
 
-	// Fast fail: must have at least enough for minimal key (16 hex) + 'HC' (2)
-	if len(input) < 16 {
-		logError("HC: input too short for key and command code")
+	if len(input) < hcMinInputLen {
+		logError("HC: input too short for key")
+
 		return nil, errorcodes.Err15
 	}
 
-	inputKeyScheme := input[0]
-	var keyLen int
-	var keyHexLen int
-	var encKeyHex string
-
-	logInfo("HC: processing input key scheme")
-	logDebug(fmt.Sprintf("HC: input key scheme: %c", inputKeyScheme))
-
-	if inputKeyScheme == 'U' || inputKeyScheme == 'T' || inputKeyScheme == 'X' {
-		keyLen = getKeyLength(inputKeyScheme)
-		keyHexLen = keyLen * 2
-		logDebug(fmt.Sprintf("HC: key length: %d bytes (%d hex chars)", keyLen, keyHexLen))
-
-		if len(input) < 1+keyHexLen {
-			logError("HC: insufficient data for key with scheme")
-			return nil, errorcodes.Err15
-		}
-		encKeyHex = string(input[1 : 1+keyHexLen])
-		input = input[1+keyHexLen:]
-	} else {
-		// No scheme provided, treat as paired single-length components
-		logInfo("HC: processing key as paired single-length components")
-		inputKeyScheme = 'X'
-		keyHexLen = 16
-
-		if len(input) < keyHexLen+2 {
-			logError("HC: insufficient data for paired single-length key")
-			return nil, errorcodes.Err15
-		}
-		encKeyHex = string(input[:keyHexLen])
-		input = input[keyHexLen:]
+	tmkPolicy := LMKKeyPolicy{
+		VariantKeyType: tmkKeyType,
+		AllowedUsages:  []string{"K0", "51"},
+		AllowedAlgs:    "DT",
+		AllowedModes:   "BE",
+		ParityErr:      errorcodes.Err10,
+		AllowPlain16H:  true,
+		AllowXScheme:   true,
 	}
 
-	// Accept and skip optional fields after 'HC' (delimiter, key schemes, reserved, LMK id, etc.)
-	if len(input) > 0 && input[0] == ';' {
-		logInfo("HC: processing optional fields")
-		input = input[1:]
-		// Only skip up to 3 optional fields if present, but do not require them
-		for i := range 3 {
-			if len(input) == 0 {
-				break
-			}
-			logDebug(fmt.Sprintf("HC: skipping optional field %d", i+1))
-			input = input[1:]
-		}
-	}
-
-	if len(input) > 0 && input[0] == '%' {
-		logInfo("HC: processing LMK identifier")
-		if len(input) >= 3 {
-			_ = input[3:]
-		} else {
-			logDebug("HC: incomplete LMK identifier, skipping")
-			_ = input[len(input):] // skip to end
-		}
-	}
-
-	logInfo("HC: decoding input key")
-	encKeyBytes, err := hex.DecodeString(encKeyHex)
+	tmkKey, rest, err := readLMKKey("HC", "TMK", input, tmkPolicy, "")
 	if err != nil {
-		logError("HC: invalid key hex format")
-		return nil, errorcodes.Err15
+		return nil, err
 	}
-	logDebug(fmt.Sprintf("HC: encoded key value: %x", encKeyBytes))
 
-	const keyType = "002"
-	logInfo("HC: decrypting key under LMK")
-	clearKey, err := LMKProviderInstance.DecryptUnderLMK(encKeyBytes, keyType, inputKeyScheme)
+	opts, err := parseHCOptions(rest, tmkKey)
 	if err != nil {
-		logError("HC: key decryption failed")
-		return nil, errorcodes.Err10
+		return nil, err
 	}
 
-	logInfo("HC: verifying key parity")
-	if !cryptoutils.CheckKeyParity(clearKey) {
-		logError("HC: key parity check failed")
-		return nil, errorcodes.Err10
+	isKB, effLMKID, err := validateHCContext(tmkKey, opts)
+	if err != nil {
+		return nil, err
 	}
 
-	genKeyLen := getKeyLength(inputKeyScheme)
-	logInfo("HC: generating new random key")
+	genKeyLen := len(tmkKey.ClearKey)
+	if !tmkKey.IsKeyBlock {
+		genKeyLen = getKeyLength(tmkKey.Scheme)
+	}
+
 	newKey, err := LMKProviderInstance.RandomKey(genKeyLen)
 	if err != nil {
 		logError("HC: random key generation failed")
+
 		return nil, errorcodes.Err20
 	}
 
-	logInfo("HC: encrypting generated key under LMK")
-	lmkEncryptedKey, err := LMKProviderInstance.EncryptUnderLMK(newKey, keyType, inputKeyScheme)
+	tmkOut, err := encryptHCKeyUnderTMK(tmkKey.ClearKey, newKey, opts, isKB)
 	if err != nil {
-		logError("HC: key encryption under LMK failed")
-		return nil, errorcodes.Err20
+		return nil, err
 	}
 
-	logInfo("HC: encrypting generated key under TMK")
-	tmkEncryptedKey := make([]byte, len(newKey))
-	block := cryptoutils.PrepareTripleDESKey(clearKey)
-	cipher, err := des.NewTripleDESCipher(block)
+	lmkOut, err := protectHCKeyUnderLMK(newKey, opts, isKB, effLMKID)
 	if err != nil {
-		logError("HC: failed to create TMK cipher")
-		return nil, errorcodes.Err20
+		return nil, err
 	}
 
-	for i := 0; i < len(newKey); i += 8 {
-		cipher.Encrypt(tmkEncryptedKey[i:i+8], newKey[i:i+8])
-	}
+	resp := make([]byte, 0, 4+len(tmkOut)+len(lmkOut))
+	resp = append(resp, "HD00"...)
+	resp = append(resp, tmkOut...)
+	resp = append(resp, lmkOut...)
 
-	logInfo("HC: formatting response")
-	resp := []byte("HD00")
-	resp = appendEncryptedKeyToResponse(resp, inputKeyScheme, tmkEncryptedKey)
-	resp = appendEncryptedKeyToResponse(resp, inputKeyScheme, lmkEncryptedKey)
-
-	logDebug(fmt.Sprintf("HC: response value: %x", resp))
+	logDebug(fmt.Sprintf("HC: response length: %d", len(resp)))
 
 	return resp, nil
+}
+
+func parseHCOptions(rest []byte, tmkKey UnwrappedLMKKey) (hcOptions, error) {
+	opts := hcOptions{
+		tmkScheme: tmkKey.Scheme,
+		lmkScheme: tmkKey.Scheme,
+	}
+
+	if tmkKey.IsKeyBlock {
+		opts.tmkScheme = defaultZMKSchemeForLength(len(tmkKey.ClearKey))
+		opts.lmkScheme = thalesKeyBlockScheme
+	}
+
+	if len(rest) > 0 && rest[0] == ';' {
+		rest = parseHCSchemeFields(rest[1:], &opts)
+	}
+
+	lmkID, attrs, err := parseLMKIDAndKeyBlockAttrs("HC", rest, false)
+	if err != nil {
+		return hcOptions{}, err
+	}
+
+	opts.lmkID = lmkID
+	opts.kbAttrs = attrs
+
+	return opts, nil
+}
+
+func parseHCSchemeFields(rest []byte, opts *hcOptions) []byte {
+	var fields []byte
+
+	for len(rest) > 0 && len(fields) < 3 && rest[0] != kbLMKIDFlag && rest[0] != kbAttrDelimiter {
+		fields = append(fields, rest[0])
+		rest = rest[1:]
+	}
+
+	if len(fields) >= 1 && fields[0] != '0' {
+		opts.tmkScheme = fields[0]
+	}
+
+	if len(fields) >= 2 && fields[1] != '0' {
+		opts.lmkScheme = fields[1]
+	}
+
+	return rest
+}
+
+func validateHCContext(tmkKey UnwrappedLMKKey, opts hcOptions) (bool, string, error) {
+	isKB, effLMKID, err := validateLMKContext("HC", opts.lmkID, tmkKey)
+	if err != nil {
+		return false, "", err
+	}
+
+	if !isKB && opts.lmkScheme == thalesKeyBlockScheme {
+		return false, "", errorcodes.ErrA1
+	}
+
+	if isKB && opts.lmkScheme != thalesKeyBlockScheme {
+		return false, "", errorcodes.ErrA1
+	}
+
+	return isKB, effLMKID, nil
+}
+
+func hcKeyBlockHeader(keyLen int, opts hcOptions, effLMKID string) KeyBlockHeader {
+	alg := byte('T')
+	if keyLen == singleKeyLength {
+		alg = 'D'
+	}
+
+	if opts.kbAttrs != nil {
+		return KeyBlockHeader{
+			Version:        thalesKeyBlockVersion1,
+			KeyUsage:       opts.kbAttrs.KeyUsage,
+			Algorithm:      alg,
+			ModeOfUse:      opts.kbAttrs.ModeOfUse,
+			KeyVersionNum:  opts.kbAttrs.KeyVersionNum,
+			Exportability:  opts.kbAttrs.Exportability,
+			OptionalBlocks: opts.kbAttrs.OptionalBlocks,
+			LMKID:          effLMKID,
+		}
+	}
+
+	return KeyBlockHeader{
+		Version:       thalesKeyBlockVersion1,
+		KeyUsage:      "71",
+		Algorithm:     alg,
+		ModeOfUse:     'B',
+		KeyVersionNum: "00",
+		Exportability: 'N',
+		LMKID:         effLMKID,
+	}
+}
+
+func encryptHCKeyUnderTMK(clearTMK, newKey []byte, opts hcOptions, isKB bool) ([]byte, error) {
+	if opts.tmkScheme == keyBlockScheme {
+		hdr := hcKeyBlockHeader(len(newKey), opts, "")
+
+		block, err := sealKeyBlockWithHeader("HC", clearTMK, newKey, hdr)
+		if err != nil {
+			return nil, err
+		}
+
+		return append([]byte{keyBlockScheme}, block...), nil
+	}
+
+	if isKB {
+		if err := validateA0ZMKSchemeLength(opts.tmkScheme, len(newKey)); err != nil {
+			return nil, err
+		}
+	}
+
+	enc, err := underZMK(clearTMK, newKey, true)
+	if err != nil {
+		logError("HC: failed to encrypt generated key under TMK")
+
+		return nil, errorcodes.Err20
+	}
+
+	if opts.tmkScheme == 'Z' {
+		return cryptoutils.Raw2B(enc), nil
+	}
+
+	return appendEncryptedKeyToResponse(nil, opts.tmkScheme, enc), nil
+}
+
+func protectHCKeyUnderLMK(newKey []byte, opts hcOptions, isKB bool, effLMKID string) ([]byte, error) {
+	if isKB {
+		hdr := hcKeyBlockHeader(len(newKey), opts, effLMKID)
+
+		var rawOpts []byte
+		if opts.kbAttrs != nil {
+			rawOpts = opts.kbAttrs.RawOptBlocks
+		}
+
+		template, err := buildKeyBlockTemplate(hdr, rawOpts)
+		if err != nil {
+			return nil, err
+		}
+
+		return LMKProviderInstance.WrapLMKKeyBlock(template, newKey, effLMKID)
+	}
+
+	enc, err := LMKProviderInstance.EncryptUnderLMK(newKey, tmkKeyType, opts.lmkScheme)
+	if err != nil {
+		logError("HC: key encryption under LMK failed")
+
+		return nil, errorcodes.Err20
+	}
+
+	return appendEncryptedKeyToResponse(nil, opts.lmkScheme, enc), nil
 }

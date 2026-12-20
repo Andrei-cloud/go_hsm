@@ -23,46 +23,6 @@ const (
 	visaOldPinUDKLen  = visaOldPinLen + visaUDKLen
 )
 
-// readTaggedLMKKey parses a scheme-prefixed variant-LMK key ('U', 'T', or 'X'),
-// decrypts it under LMK using keyType, and returns the clear key and remaining input.
-func readTaggedLMKKey(cmd string, data []byte, keyType string) ([]byte, []byte, error) {
-	if len(data) < 1 {
-		logError(cmd + ": missing key scheme")
-
-		return nil, nil, errorcodes.Err15
-	}
-
-	scheme := data[0]
-	if scheme != 'U' && scheme != 'T' && scheme != 'X' {
-		logError(cmd + ": invalid key scheme")
-
-		return nil, nil, errorcodes.Err15
-	}
-
-	hexLen := getKeyLength(scheme) * hexDigitsPerByte
-	if len(data) < 1+hexLen {
-		logError(cmd + ": insufficient data for key")
-
-		return nil, nil, errorcodes.Err15
-	}
-
-	encBytes, err := hex.DecodeString(string(data[1 : 1+hexLen]))
-	if err != nil {
-		logError(cmd + ": invalid key hex format")
-
-		return nil, nil, errorcodes.Err15
-	}
-
-	clearKey, err := LMKProviderInstance.DecryptUnderLMK(encBytes, keyType, scheme)
-	if err != nil {
-		logError(cmd + ": failed to decrypt key under LMK")
-
-		return nil, nil, errorcodes.Err68
-	}
-
-	return clearKey, data[1+hexLen:], nil
-}
-
 // cryptPinBlock encrypts or decrypts a single 8-byte PIN block under clearKey using 3DES.
 func cryptPinBlock(clearKey, block []byte, encrypt bool) ([]byte, error) {
 	if len(block) != pinBlockByteLen {
@@ -95,23 +55,23 @@ func effectiveParamKind(srcFormat, dstFormat pinblock.PinBlockFormat) pinblock.F
 	return dstFormat.ParamKind()
 }
 
-func readRequiredPrefix(cmd, missingMsg string, data []byte, length int) (string, error) {
+func readRequiredPrefix(cmd, missingMsg string, data []byte, length int) (string, []byte, error) {
 	if len(data) < length {
 		logError(cmd + ": " + missingMsg)
 
-		return "", errorcodes.Err15
+		return "", nil, errorcodes.Err15
 	}
 
-	return string(data[:length]), nil
+	return string(data[:length]), data[length:], nil
 }
 
 // parsePinBlockExtraData extracts format-specific trailing data (PAN, Docutel pad,
-// or Visa UDK/old PIN) required by either srcFormat or dstFormat.
+// or Visa UDK/old PIN) required by either srcFormat or dstFormat and returns what follows.
 func parsePinBlockExtraData(
 	cmd string,
 	srcFormat, dstFormat pinblock.PinBlockFormat,
 	data []byte,
-) (string, error) {
+) (string, []byte, error) {
 	switch effectiveParamKind(srcFormat, dstFormat) {
 	case pinblock.ParamPAN:
 		return readRequiredPrefix(cmd, "missing PAN for PAN-based format", data, panDigitsLen)
@@ -120,16 +80,16 @@ func parsePinBlockExtraData(
 	case pinblock.ParamVisaUDK:
 		return readRequiredPrefix(cmd, "missing UDK for Visa format 41", data, visaUDKLen)
 	case pinblock.ParamVisaOldPinUDK:
-		raw, err := readRequiredPrefix(cmd, "missing old PIN/UDK for Visa format 42", data, visaOldPinUDKLen)
+		raw, rest, err := readRequiredPrefix(cmd, "missing old PIN/UDK for Visa format 42", data, visaOldPinUDKLen)
 		if err != nil {
-			return "", err
+			return "", nil, err
 		}
 
-		return raw[:visaOldPinLen] + "|" + raw[visaOldPinLen:], nil
+		return raw[:visaOldPinLen] + "|" + raw[visaOldPinLen:], rest, nil
 	case pinblock.ParamNone:
-		return "", nil
+		return "", data, nil
 	default:
-		return "", nil
+		return "", data, nil
 	}
 }
 
@@ -193,11 +153,9 @@ const pinTranslationFieldsMinLen = pinLengthFieldLen + pinBlockHexLen + pinForma
 
 // translatePinFields handles the request fields that follow the two keys in the PIN
 // translation commands (CA, CC): maximum PIN length (2N, not enforced), the source
-// PIN block (16H), the source and destination format codes (2N each) and the extra
-// data those formats need (PAN, Docutel padding). It returns the response body that
-// follows the response and error codes: PIN length (2N), destination PIN block (16H)
-// and destination format code.
-func translatePinFields(cmd string, srcKey, dstKey, data []byte) ([]byte, error) {
+// PIN block (16H), the source and destination format codes (2N each), the extra data
+// those formats need (PAN, Docutel padding), and an optional '%' + LMK identifier.
+func translatePinFields(cmd string, srcKey, dstKey UnwrappedLMKKey, data []byte) ([]byte, error) {
 	if len(data) < pinTranslationFieldsMinLen {
 		logError(cmd + ": Insufficient data for PIN block fields")
 
@@ -226,12 +184,21 @@ func translatePinFields(cmd string, srcKey, dstKey, data []byte) ([]byte, error)
 		return nil, errorcodes.Err23
 	}
 
-	extra, err := parsePinBlockExtraData(cmd, srcFormat, dstFormat, data)
+	extra, rest, err := parsePinBlockExtraData(cmd, srcFormat, dstFormat, data)
 	if err != nil {
 		return nil, err
 	}
 
-	clearPin, out, err := translatePinBlock(cmd, srcKey, dstKey, pinHex, srcFormat, dstFormat, extra)
+	lmkID, _, err := parseOptionalLMKID(cmd, rest)
+	if err != nil {
+		return nil, err
+	}
+
+	if _, _, err := validateLMKContext(cmd, lmkID, srcKey, dstKey); err != nil {
+		return nil, err
+	}
+
+	clearPin, out, err := translatePinBlock(cmd, srcKey.ClearKey, dstKey.ClearKey, pinHex, srcFormat, dstFormat, extra)
 	if err != nil {
 		return nil, err
 	}

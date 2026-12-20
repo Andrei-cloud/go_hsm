@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -33,6 +34,9 @@ const (
 	defaultPoolSize              = 10
 	configDirPerm                = 0o755
 	configFilePerm               = 0o644
+	lmkIDLen                     = 2
+	aes256KeyHexLen              = 64
+	reservedVariantLMKID         = "00"
 )
 
 var (
@@ -40,6 +44,10 @@ var (
 	ErrInvalidHeaderLength = errors.New("invalid server header length")
 	// ErrInvalidMaxMessageSize is returned when the configured maximum wire message size is out of bounds.
 	ErrInvalidMaxMessageSize = errors.New("invalid server max message size")
+	// ErrInvalidLMKID is returned when a configured key-block LMK slot is not a 2-digit ID in "01"-"99".
+	ErrInvalidLMKID = errors.New("invalid key-block LMK identifier")
+	// ErrInvalidLMKKey is returned when a configured AES-256 key-block LMK is not 64 hex characters.
+	ErrInvalidLMKKey = errors.New("invalid key-block LMK key")
 )
 
 //nolint:gochecknoglobals // config holds the process-wide configuration singleton.
@@ -75,6 +83,10 @@ type Config struct {
 	Log struct {
 		Level  string
 		Format string
+	}
+	// LMK configuration.
+	LMK struct {
+		KeyBlocks map[string]string
 	}
 }
 
@@ -152,7 +164,42 @@ func (c *Config) Validate() error {
 		return err
 	}
 
-	return ValidateMaxMessageSize(c.Server.MaxMessageSize, c.Server.HeaderLength)
+	if err := ValidateMaxMessageSize(c.Server.MaxMessageSize, c.Server.HeaderLength); err != nil {
+		return err
+	}
+
+	return ValidateKeyBlockLMKs(c.LMK.KeyBlocks)
+}
+
+// ValidateKeyBlockLMKs validates optional custom AES-256 key-block LMK entries.
+// Keys must be 2-digit slot IDs in "01"-"99" ("00" is reserved for the variant LMK),
+// and values must be 64 hex characters (32 bytes / AES-256).
+func ValidateKeyBlockLMKs(keyBlocks map[string]string) error {
+	for lmkID, keyHex := range keyBlocks {
+		if len(lmkID) != lmkIDLen || lmkID[0] < '0' || lmkID[0] > '9' || lmkID[1] < '0' || lmkID[1] > '9' {
+			return fmt.Errorf("%w: %q (must be two digits 01-99)", ErrInvalidLMKID, lmkID)
+		}
+
+		if lmkID == reservedVariantLMKID {
+			return fmt.Errorf("%w: %q is reserved for variant LMK", ErrInvalidLMKID, lmkID)
+		}
+
+		if len(keyHex) != aes256KeyHexLen {
+			return fmt.Errorf(
+				"%w for slot %s: expected %d hex chars, got %d",
+				ErrInvalidLMKKey,
+				lmkID,
+				aes256KeyHexLen,
+				len(keyHex),
+			)
+		}
+
+		if _, err := hex.DecodeString(keyHex); err != nil {
+			return fmt.Errorf("%w for slot %s: %w", ErrInvalidLMKKey, lmkID, err)
+		}
+	}
+
+	return nil
 }
 
 // ValidateHeaderLength checks that length is within the Thales payShield 9000 v3.4 range (1..255 bytes).
@@ -208,6 +255,8 @@ func setDefaults(inst *viper.Viper) {
 
 	inst.SetDefault("log.level", "info")
 	inst.SetDefault("log.format", "human")
+
+	inst.SetDefault("lmk.keyblocks", map[string]string{})
 }
 
 // ensureConfig creates a default config file in $HOME/.go_hsm if none exists.

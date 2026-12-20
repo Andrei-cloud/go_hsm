@@ -1,16 +1,18 @@
 package keyblocklmk
 
 import (
-	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/subtle"
 	"encoding/hex"
-	"errors"
 	"fmt"
 )
 
-// ErrMACVerificationFailed is returned when MAC verification fails during key block unwrapping.
-var ErrMACVerificationFailed = errors.New("mac verification failed")
+const (
+	aesBlockHexLen     = aes.BlockSize * hexCharsPerByte
+	keyLengthPrefixLen = 2
+	minKeyBlockBodyLen = HeaderSize + aesBlockHexLen + thalesMACLengthHex
+)
 
 // UnwrapDiagnostics contains diagnostic information from key block unwrapping.
 type UnwrapDiagnostics struct {
@@ -20,137 +22,153 @@ type UnwrapDiagnostics struct {
 
 // UnwrapKeyBlock decrypts a key block using the LMK and returns the Header and clear key.
 // The key block must be in Thales 'S' format.
-//
-// Example:
-//
-//	lmk := []byte{0x00, 0x01, 0x02, ...} // 32 bytes LMK
-//	keyBlock := []byte("S...") // Encrypted key block
-//	header, clearKey, err := UnwrapKeyBlock(lmk, keyBlock)
-//	if err != nil {
-//		log.Fatal(err)
-//	}
-//	// header contains metadata, clearKey is the decrypted key
 func UnwrapKeyBlock(lmk, keyBlock []byte) (*Header, []byte, error) {
-	header, clearKey, err := unwrapKeyBlockInternal(lmk, keyBlock)
+	header, _, clearKey, err := UnwrapKeyBlockWithRawHeader(lmk, keyBlock)
 
 	return header, clearKey, err
 }
 
-// unwrapKeyBlockInternal decrypts a key block using the LMK and returns the Header and clear key.
-func unwrapKeyBlockInternal(lmk, keyBlock []byte) (*Header, []byte, error) {
-	// Store first byte as format and keyBlockStr from next byte.
-	if len(keyBlock) == 0 {
-		return nil, nil, errors.New("key block is empty")
+// UnwrapKeyBlockWithRawHeader decrypts a Thales 'S' key block under lmk and returns
+// the parsed Header, a copy of the 16-byte raw ASCII header, and the clear key.
+func UnwrapKeyBlockWithRawHeader(lmk, keyBlock []byte) (*Header, []byte, []byte, error) {
+	body, header, optLen, err := parseAndValidateKeyBlock(keyBlock)
+	if err != nil {
+		return nil, nil, nil, err
 	}
 
-	_ = keyBlock[0]
-	keyBlockStr := string(keyBlock[1:])
+	macOffset := len(body) - thalesMACLengthHex
 
-	var (
-		header     Header
-		macInput   []byte
-		cipherText []byte
-		recvMac    []byte
-		macLen     int
-	)
-
-	// Input should always be binary.
-	binaryKeyBlock := []byte(keyBlockStr)
-
-	// Minimum length: 16-byte header + 8-byte MAC.
-	if len(binaryKeyBlock) < 16+8 {
-		return nil, nil, errors.New("key block too short")
+	binCiphertext, binRecvMAC, err := decodeKeyBlockSections(body[HeaderSize+optLen:macOffset], body[macOffset:])
+	if err != nil {
+		return nil, nil, nil, err
 	}
 
-	if err := header.fromBytes(binaryKeyBlock[:16]); err != nil {
-		return nil, nil, fmt.Errorf("invalid header: %v", err)
-	}
-
-	macLen = aes.BlockSize // 16 bytes for CMAC
-
-	// Parse optional blocks.
-	offset := 16
-	optCount := int(header.OptionalBlocks)
-	for i := 0; i < optCount; i++ {
-		if offset+3 > len(binaryKeyBlock) {
-			return nil, nil, errors.New("truncated optional block")
-		}
-		length := int(binaryKeyBlock[offset+2])
-		blockEnd := offset + 3 + length
-		if blockEnd > len(binaryKeyBlock) {
-			return nil, nil, errors.New("optional block length out of range")
-		}
-		offset = blockEnd
-	}
-
-	// Extract ciphertext and MAC.
-	if len(binaryKeyBlock) < offset+macLen {
-		return nil, nil, errors.New("key block data too short for MAC")
-	}
-
-	cipherText = binaryKeyBlock[offset : len(binaryKeyBlock)-macLen]
-	recvMac = binaryKeyBlock[len(binaryKeyBlock)-macLen:]
-
-	// MAC input is binary representation.
-	macInput = make([]byte, 0, offset+len(cipherText))
-	macInput = append(macInput, binaryKeyBlock[:offset]...)
-	macInput = append(macInput, cipherText...)
-
-	// Derive KBEK and KBAK.
 	kbek, kbak, err := deriveEncryptionAndMACKeys(lmk, len(lmk))
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, fmt.Errorf("key derivation failed: %w", err)
+	}
+	defer clear(kbek)
+	defer clear(kbak)
+
+	if err := verifyKeyBlockMAC(kbak, body[:macOffset], binRecvMAC); err != nil {
+		return nil, nil, nil, err
 	}
 
-	// Compute CMAC on the prepared MAC input.
+	rawHeader := append([]byte(nil), body[:HeaderSize]...)
+
+	clearKey, err := decryptKeyBlockPayload(kbek, rawHeader, binCiphertext)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	return &header, rawHeader, clearKey, nil
+}
+
+func decodeKeyBlockSections(hexCiphertext, hexMAC []byte) ([]byte, []byte, error) {
+	if len(hexCiphertext) < aesBlockHexLen || len(hexCiphertext)%aesBlockHexLen != 0 {
+		return nil, nil, fmt.Errorf("%w: encrypted key data length is not a valid AES block multiple", ErrKeyBlockFormat)
+	}
+
+	binRecvMAC, err := hex.DecodeString(string(hexMAC))
+	if err != nil || len(binRecvMAC) != thalesMACLengthBytes {
+		return nil, nil, fmt.Errorf("%w: invalid MAC hex encoding", ErrKeyBlockFormat)
+	}
+
+	binCiphertext, err := hex.DecodeString(string(hexCiphertext))
+	if err != nil || len(binCiphertext) == 0 || len(binCiphertext)%aes.BlockSize != 0 {
+		return nil, nil, fmt.Errorf("%w: invalid ciphertext hex encoding", ErrKeyBlockFormat)
+	}
+
+	return binCiphertext, binRecvMAC, nil
+}
+
+func parseAndValidateKeyBlock(keyBlock []byte) ([]byte, Header, int, error) {
+	if len(keyBlock) == 0 {
+		return nil, Header{}, 0, fmt.Errorf("%w: key block is empty", ErrKeyBlockFormat)
+	}
+
+	if keyBlock[0] != KeyBlockScheme {
+		return nil, Header{}, 0, fmt.Errorf(
+			"%w: expected scheme tag %q, got %q",
+			ErrKeyBlockFormat,
+			KeyBlockScheme,
+			keyBlock[0],
+		)
+	}
+
+	body := keyBlock[1:]
+	if len(body) < minKeyBlockBodyLen {
+		return nil, Header{}, 0, fmt.Errorf("%w: key block too short (%d bytes)", ErrKeyBlockFormat, len(body))
+	}
+
+	header, declaredLen, err := ParseHeader(body[:HeaderSize])
+	if err != nil {
+		return nil, Header{}, 0, err
+	}
+
+	if declaredLen != len(body) {
+		return nil, Header{}, 0, fmt.Errorf(
+			"%w: declared length %d does not match actual length %d",
+			ErrKeyBlockFormat,
+			declaredLen,
+			len(body),
+		)
+	}
+
+	_, optLen, err := ParseOptionalBlocks(body[HeaderSize:], int(header.OptionalBlocks))
+	if err != nil {
+		return nil, Header{}, 0, err
+	}
+
+	if HeaderSize+optLen+thalesMACLengthHex > len(body) {
+		return nil, Header{}, 0, fmt.Errorf("%w: key block data too short for MAC", ErrKeyBlockFormat)
+	}
+
+	return body, header, optLen, nil
+}
+
+func verifyKeyBlockMAC(kbak, macInput, binRecvMAC []byte) error {
 	calcFull, err := computeAESCMAC(kbak, macInput)
 	if err != nil {
-		return nil, nil, fmt.Errorf("cmac computation failed: %v", err)
+		return fmt.Errorf("cmac computation failed: %w", err)
+	}
+	defer clear(calcFull)
+
+	if subtle.ConstantTimeCompare(binRecvMAC, calcFull[:thalesMACLengthBytes]) != 1 {
+		return ErrMACVerificationFailed
 	}
 
-	macCalc := calcFull[:macLen/2]
+	return nil
+}
 
-	binRecvMac, err := hex.DecodeString(string(recvMac))
+func decryptKeyBlockPayload(kbek, headerIV, binCiphertext []byte) ([]byte, error) {
+	cipherBlock, err := aes.NewCipher(kbek)
 	if err != nil {
-		return nil, nil, fmt.Errorf("invalid received MAC: %v", err)
-	}
-	// Verify MAC.
-	if !bytes.Equal(binRecvMac, macCalc) {
-		return nil, nil, ErrMACVerificationFailed
+		return nil, fmt.Errorf("aes cipher init failed: %w", err)
 	}
 
-	// Decrypt ciphertext using AES-CBC with IV = header bytes.
-	headerBytes, err := header.toBytes()
-	if err != nil {
-		return nil, nil, err
+	plainPadded := make([]byte, len(binCiphertext))
+	defer clear(plainPadded)
+
+	cbc := cipher.NewCBCDecrypter(cipherBlock, headerIV)
+	cbc.CryptBlocks(plainPadded, binCiphertext)
+
+	if len(plainPadded) < keyLengthPrefixLen {
+		return nil, fmt.Errorf("%w: decrypted payload too short", ErrKeyBlockFormat)
 	}
 
-	cipherBlockObj, err := aes.NewCipher(kbek)
-	if err != nil {
-		return nil, nil, fmt.Errorf("aes cipher init failed: %v", err)
-	}
-	binCipherText, err := hex.DecodeString(string(cipherText))
-	if err != nil {
-		return nil, nil, fmt.Errorf("invalid ciphertext hex: %v", err)
+	keyBits := int(plainPadded[0])<<bitsPerByte | int(plainPadded[1])
+	if keyBits == 0 || keyBits%bitsPerByte != 0 {
+		return nil, fmt.Errorf("%w: invalid key bit length %d", ErrKeyBlockFormat, keyBits)
 	}
 
-	cbc := cipher.NewCBCDecrypter(cipherBlockObj, headerBytes)
-	plainPadded := make([]byte, len(binCipherText))
-	cbc.CryptBlocks(plainPadded, binCipherText)
-
-	// Remove length prefix and padding.
-	if len(plainPadded) < 2 {
-		return nil, nil, errors.New("decrypted data too short")
+	expectedBytes := keyBits / bitsPerByte
+	if expectedBytes > len(plainPadded)-keyLengthPrefixLen {
+		return nil, fmt.Errorf("%w: declared key length %d exceeds payload", ErrKeyBlockFormat, expectedBytes)
 	}
 
-	keyBits := int(plainPadded[0])<<8 | int(plainPadded[1])
-	expectedBytes := (keyBits + 7) / 8
+	clearKey := make([]byte, expectedBytes)
+	copy(clearKey, plainPadded[keyLengthPrefixLen:keyLengthPrefixLen+expectedBytes])
 
-	if expectedBytes > len(plainPadded)-2 {
-		return nil, nil, errors.New("invalid key length in data")
-	}
-
-	clearKey := plainPadded[2 : 2+expectedBytes]
-
-	return &header, clearKey, nil
+	return clearKey, nil
 }

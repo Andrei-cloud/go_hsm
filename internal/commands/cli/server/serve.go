@@ -137,7 +137,7 @@ func runServe(cmd *cobra.Command, _ []string) error {
 		return err
 	}
 
-	hsmInstance, err := hsm.NewHSM(hsm.FirmwareVersion, false)
+	hsmInstance, err := buildHSMInstance(cfg)
 	if err != nil {
 		return fmt.Errorf("failed to initialize HSM instance: %w", err)
 	}
@@ -175,6 +175,30 @@ func runServe(cmd *cobra.Command, _ []string) error {
 	defer stopReload()
 
 	return runServerUntilShutdown(ctx, srv, stopReload)
+}
+
+func buildHSMInstance(cfg *config.Config) (*hsm.HSM, error) {
+	if err := config.ValidateKeyBlockLMKs(cfg.LMK.KeyBlocks); err != nil {
+		return nil, fmt.Errorf("validate configured key-block LMKs: %w", err)
+	}
+
+	reg, err := hsm.NewDefaultLMKRegistry()
+	if err != nil {
+		return nil, fmt.Errorf("create default LMK registry: %w", err)
+	}
+
+	for lmkID, lmkHex := range cfg.LMK.KeyBlocks {
+		if err := reg.RegisterKeyBlockLMK(lmkID, lmkHex); err != nil {
+			return nil, fmt.Errorf("register key-block LMK %s: %w", lmkID, err)
+		}
+	}
+
+	hsmInstance, err := hsm.NewHSMWithRegistry(hsm.FirmwareVersion, false, reg)
+	if err != nil {
+		return nil, fmt.Errorf("create HSM with LMK registry: %w", err)
+	}
+
+	return hsmInstance, nil
 }
 
 func runServerUntilShutdown(ctx context.Context, srv *server.Server, stopReload func()) error {

@@ -13,32 +13,150 @@ const (
 	zmkKeyType      = "000" // ZMK, LMK pair 04-05
 	keyTypeLength   = 3
 	kcvDigits       = 6
+	kcvLongDigits   = 16
 	singleKeyLength = 8
 	doubleKeyLength = 16
 	tripleKeyLength = 24
 )
 
-// readZMK reads a ZMK under LMK (16 hex digits, or 'U' and 32, or 'T' and 48),
-// decrypts it and checks its parity. It returns the clear ZMK and what follows.
-func readZMK(cmd string, data []byte) ([]byte, []byte, error) {
-	scheme, encryptedZMK, rest, err := readKeyUnderLMK(data)
+// readZMK reads a ZMK under LMK (Variant LMK 16H/'U'+32H/'T'+48H or Thales 'S' key block),
+// decrypts/unwraps it, validates usage/algorithm/mode/parity, and returns it with what follows.
+func readZMK(cmd, allowedModes string, data []byte) (UnwrappedLMKKey, []byte, error) {
+	policy := LMKKeyPolicy{
+		VariantKeyType: zmkKeyType,
+		AllowedUsages:  []string{"K0", "52"},
+		AllowedAlgs:    "DT",
+		AllowedModes:   allowedModes,
+		ParityErr:      errorcodes.Err10,
+		AllowPlain16H:  true,
+	}
+
+	return readLMKKey(cmd, "ZMK", data, policy, "")
+}
+
+// algorithmForDESKeyLength returns 'D' for 8-byte DES or 'T' for 16/24-byte TDES keys.
+func algorithmForDESKeyLength(byteLen int) (byte, error) {
+	switch byteLen {
+	case singleKeyLength:
+		return 'D', nil
+	case doubleKeyLength, tripleKeyLength:
+		return 'T', nil
+	default:
+		return 0, errorcodes.ErrA5
+	}
+}
+
+const (
+	exportRankNone         = 0
+	exportRankTrustedBlock = 1
+	exportRankSensitive    = 2
+)
+
+func exportabilityRank(exp byte) int {
+	switch exp {
+	case 'N':
+		return exportRankNone
+	case 'E':
+		return exportRankTrustedBlock
+	case 'S':
+		return exportRankSensitive
+	default:
+		return -1
+	}
+}
+
+// resolveImportedKeyBlockHeader builds the LMK Key-Block header for a key imported via A6 or FA.
+// When importing a TR-31 block, optional '#' attributes may match or restrict exportability but
+// cannot conflict with usage/mode or widen exportability.
+func resolveImportedKeyBlockHeader(
+	cmd string,
+	clearKey []byte,
+	tr31Hdr *KeyBlockHeader,
+	kbAttrs *KeyBlockAttributes,
+	lmkID string,
+) (KeyBlockHeader, []byte, error) {
+	alg, err := algorithmForDESKeyLength(len(clearKey))
 	if err != nil {
-		logError(cmd + ": invalid ZMK")
-		return nil, nil, err
+		logError(cmd + ": incompatible imported key length for DES/TDES key block")
+
+		return KeyBlockHeader{}, nil, err
 	}
 
-	clearZMK, err := LMKProviderInstance.DecryptUnderLMK(encryptedZMK, zmkKeyType, scheme)
-	if err != nil {
-		logError(cmd + ": ZMK decryption failed")
-		return nil, nil, errorcodes.Err68
+	if tr31Hdr != nil {
+		return mergeTR31HeaderWithAttrs(cmd, alg, tr31Hdr, kbAttrs, lmkID)
 	}
 
-	if !cryptoutils.CheckKeyParity(clearZMK) {
-		logError(cmd + ": ZMK parity error")
-		return nil, nil, errorcodes.Err10
+	if kbAttrs == nil {
+		logError(cmd + ": missing '#' key block header attributes")
+
+		return KeyBlockHeader{}, nil, errorcodes.Err15
 	}
 
-	return clearZMK, rest, nil
+	return KeyBlockHeader{
+		Version:        thalesKeyBlockVersion1,
+		KeyUsage:       kbAttrs.KeyUsage,
+		Algorithm:      alg,
+		ModeOfUse:      kbAttrs.ModeOfUse,
+		KeyVersionNum:  kbAttrs.KeyVersionNum,
+		Exportability:  kbAttrs.Exportability,
+		OptionalBlocks: kbAttrs.OptionalBlocks,
+		LMKID:          lmkID,
+	}, kbAttrs.RawOptBlocks, nil
+}
+
+func mergeTR31HeaderWithAttrs(
+	cmd string,
+	alg byte,
+	tr31Hdr *KeyBlockHeader,
+	kbAttrs *KeyBlockAttributes,
+	lmkID string,
+) (KeyBlockHeader, []byte, error) {
+	if tr31Hdr.Algorithm != alg {
+		logError(cmd + ": TR-31 algorithm does not match key length")
+
+		return KeyBlockHeader{}, nil, errorcodes.ErrA5
+	}
+
+	if kbAttrs == nil {
+		return KeyBlockHeader{
+			Version:       thalesKeyBlockVersion1,
+			KeyUsage:      tr31Hdr.KeyUsage,
+			Algorithm:     alg,
+			ModeOfUse:     tr31Hdr.ModeOfUse,
+			KeyVersionNum: tr31Hdr.KeyVersionNum,
+			Exportability: tr31Hdr.Exportability,
+			LMKID:         lmkID,
+		}, nil, nil
+	}
+
+	if kbAttrs.KeyUsage != tr31Hdr.KeyUsage {
+		logError(cmd + ": '#' key usage conflicts with TR-31 block")
+
+		return KeyBlockHeader{}, nil, errorcodes.ErrA6
+	}
+
+	if kbAttrs.ModeOfUse != tr31Hdr.ModeOfUse {
+		logError(cmd + ": '#' mode of use conflicts with TR-31 block")
+
+		return KeyBlockHeader{}, nil, errorcodes.ErrA8
+	}
+
+	if exportabilityRank(kbAttrs.Exportability) > exportabilityRank(tr31Hdr.Exportability) {
+		logError(cmd + ": '#' exportability widens TR-31 block restriction")
+
+		return KeyBlockHeader{}, nil, errorcodes.ErrAA
+	}
+
+	return KeyBlockHeader{
+		Version:        thalesKeyBlockVersion1,
+		KeyUsage:       kbAttrs.KeyUsage,
+		Algorithm:      alg,
+		ModeOfUse:      kbAttrs.ModeOfUse,
+		KeyVersionNum:  kbAttrs.KeyVersionNum,
+		Exportability:  kbAttrs.Exportability,
+		OptionalBlocks: kbAttrs.OptionalBlocks,
+		LMKID:          lmkID,
+	}, kbAttrs.RawOptBlocks, nil
 }
 
 // zoneSchemeLength is the key length in bytes that a key-under-ZMK scheme tag

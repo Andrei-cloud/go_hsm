@@ -13,7 +13,24 @@ import (
 var (
 	errFirmwareVersionUnavailable = errors.New("failed to get firmware version")
 	errEmptyFirmwareVersion       = errors.New("empty firmware version")
+	errReadRandomBytes            = errors.New("failed to read random bytes")
+	errRandomBytesMismatch        = errors.New("random bytes length mismatch")
 )
+
+// randomBytes asks the host for length uniform bytes from its CSPRNG without DES parity.
+func randomBytes(length int) ([]byte, error) {
+	buf := wasmRandomBytes(uint32(length)) //nolint:gosec // small key/padding lengths.
+	if buf == 0 {
+		return nil, errReadRandomBytes
+	}
+
+	raw := hsmplugin.Buffer(buf).ToBytes()
+	if len(raw) != length {
+		return nil, errRandomBytesMismatch
+	}
+
+	return append([]byte(nil), raw...), nil
+}
 
 func randomKey(length int) ([]byte, error) {
 	buf := wasmRandomKey(uint32(length))
@@ -210,14 +227,119 @@ func pinUnderLMKResult(buf uint64) (string, error) {
 // pinUnderLMKError maps a host status code to its HSM error (no package-level map:
 // TinyGo plugins).
 func pinUnderLMKError(code string) error {
-	switch code {
-	case errorcodes.Err14.CodeOnly():
-		return errorcodes.Err14
-	case errorcodes.Err15.CodeOnly():
-		return errorcodes.Err15
-	case errorcodes.Err24.CodeOnly():
-		return errorcodes.Err24
-	default:
-		return errorcodes.Err68
+	return hostStatusError(code)
+}
+
+// hostStatusError maps a 2-character host status code to its HSMError.
+// Uses a slice scan rather than a package-level map for TinyGo -scheduler=none safety.
+func hostStatusError(code string) error {
+	for _, hsmErr := range []errorcodes.HSMError{
+		errorcodes.Err13,
+		errorcodes.Err14,
+		errorcodes.Err15,
+		errorcodes.Err24,
+		errorcodes.Err46,
+		errorcodes.Err83,
+		errorcodes.ErrA1,
+		errorcodes.ErrA2,
+		errorcodes.ErrA3,
+		errorcodes.ErrA4,
+		errorcodes.ErrB2,
+	} {
+		if hsmErr.CodeOnly() == code {
+			return hsmErr
+		}
 	}
+
+	return errorcodes.Err68
+}
+
+func optionalStringBuffer(str string) (uint32, uint32) {
+	if str == "" {
+		return 0, 0
+	}
+
+	return hsmplugin.ToBuffer([]byte(str)).AddressSize()
+}
+
+func statusPrefixedBytes(buf uint64) ([]byte, error) {
+	if buf == 0 {
+		return nil, errorcodes.Err68
+	}
+
+	raw := hsmplugin.Buffer(buf).ToBytes()
+	if len(raw) < pinUnderLMKStatusLen {
+		return nil, errorcodes.Err68
+	}
+
+	status := string(raw[:pinUnderLMKStatusLen])
+	if status != "00" {
+		return nil, hostStatusError(status)
+	}
+
+	return append([]byte(nil), raw[pinUnderLMKStatusLen:]...), nil
+}
+
+// wrapLMKKeyBlock calls the host WrapLMKKeyBlock import to wrap clearKey with headerTemplate.
+func wrapLMKKeyBlock(headerTemplate, clearKey []byte, lmkID string) ([]byte, error) {
+	hdrPtr, hdrLen := hsmplugin.ToBuffer(headerTemplate).AddressSize()
+	keyPtr, keyLen := hsmplugin.ToBuffer(clearKey).AddressSize()
+	idPtr, idLen := optionalStringBuffer(lmkID)
+
+	return statusPrefixedBytes(wasmWrapLMKKeyBlock(hdrPtr, hdrLen, keyPtr, keyLen, idPtr, idLen))
+}
+
+// unwrapLMKKeyBlock calls the host UnwrapLMKKeyBlock import and returns the 16-byte raw ASCII
+// header and clear key bytes.
+func unwrapLMKKeyBlock(keyBlock []byte, lmkID string) ([]byte, []byte, error) {
+	blkPtr, blkLen := hsmplugin.ToBuffer(keyBlock).AddressSize()
+	idPtr, idLen := optionalStringBuffer(lmkID)
+
+	payload, err := statusPrefixedBytes(wasmUnwrapLMKKeyBlock(blkPtr, blkLen, idPtr, idLen))
+	if err != nil {
+		return nil, nil, err
+	}
+
+	if len(payload) < thalesKeyBlockHeaderLen+1 {
+		return nil, nil, errorcodes.Err83
+	}
+
+	rawHeader := append([]byte(nil), payload[:thalesKeyBlockHeaderLen]...)
+	clearKey := append([]byte(nil), payload[thalesKeyBlockHeaderLen:]...)
+
+	return rawHeader, clearKey, nil
+}
+
+// encryptPINUnderKeyBlockLMK asks the host to encrypt a clear PIN under an AES key-block LMK.
+func encryptPINUnderKeyBlockLMK(pin, account, lmkID string) (string, error) {
+	pinPtr, pinLen := hsmplugin.ToBuffer([]byte(pin)).AddressSize()
+	accPtr, accLen := hsmplugin.ToBuffer([]byte(account)).AddressSize()
+	idPtr, idLen := optionalStringBuffer(lmkID)
+
+	return pinUnderLMKResult(wasmEncryptPINUnderKeyBlockLMK(pinPtr, pinLen, accPtr, accLen, idPtr, idLen))
+}
+
+// decryptPINUnderKeyBlockLMK asks the host to open a 'J' + 32H PIN under an AES key-block LMK.
+func decryptPINUnderKeyBlockLMK(enc, account, lmkID string) (string, error) {
+	encPtr, encLen := hsmplugin.ToBuffer([]byte(enc)).AddressSize()
+	accPtr, accLen := hsmplugin.ToBuffer([]byte(account)).AddressSize()
+	idPtr, idLen := optionalStringBuffer(lmkID)
+
+	return pinUnderLMKResult(wasmDecryptPINUnderKeyBlockLMK(encPtr, encLen, accPtr, accLen, idPtr, idLen))
+}
+
+// lmkTypeForID queries the host for whether lmkID is a Variant ('V') or Key-Block ('K') LMK.
+func lmkTypeForID(lmkID string) (byte, error) {
+	idPtr, idLen := optionalStringBuffer(lmkID)
+
+	payload, err := statusPrefixedBytes(wasmLMKTypeForID(idPtr, idLen))
+	if err != nil {
+		return 0, err
+	}
+
+	if len(payload) != 1 {
+		return 0, errorcodes.Err68
+	}
+
+	return payload[0], nil
 }

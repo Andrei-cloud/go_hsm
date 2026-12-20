@@ -6,7 +6,6 @@ import (
 	"strings"
 
 	"github.com/andrei-cloud/go_hsm/internal/errorcodes"
-	"github.com/andrei-cloud/go_hsm/pkg/cryptoutils"
 	"github.com/andrei-cloud/go_hsm/pkg/pinblock"
 )
 
@@ -89,22 +88,27 @@ func sealPinBlockFromLMK(cmd string, clearKey []byte, pin, formatCode, account s
 	return strings.ToUpper(hex.EncodeToString(enc)), nil
 }
 
-// readPINKey reads a ZPK or TPK under the LMK ('U', 'T' or 'X' scheme) and checks
-// parity. parityErr is returned on a parity failure: the source key error (10) for
-// JE/JC, the destination key error (11) for JG, matching CA/CC.
-func readPINKey(cmd string, data []byte, keyType string, parityErr error) ([]byte, []byte, error) {
-	key, rest, err := readTaggedLMKKey(cmd, data, keyType)
-	if err != nil {
-		return nil, nil, err
+// readPINKey reads a ZPK or TPK under either a Variant LMK ('U', 'T' or 'X') or a
+// Thales Key Block LMK ('S') and enforces usage, algorithm, mode of use, and parity.
+func readPINKey(
+	cmd string,
+	data []byte,
+	keyType string,
+	allowedUsages []string,
+	allowedModes string,
+	parityErr error,
+) (UnwrappedLMKKey, []byte, error) {
+	policy := LMKKeyPolicy{
+		VariantKeyType: keyType,
+		AllowedUsages:  allowedUsages,
+		AllowedAlgs:    "DT",
+		AllowedModes:   allowedModes,
+		ParityErr:      parityErr,
+		AllowXScheme:   true,
+		BadSchemeErr:   errorcodes.Err15,
 	}
 
-	if !cryptoutils.CheckKeyParity(key) {
-		logError(cmd + ": PIN key parity error")
-
-		return nil, nil, parityErr
-	}
-
-	return key, rest, nil
+	return readLMKKey(cmd, "PIN key", data, policy, "")
 }
 
 // isDecimal reports whether digits is non-empty and every byte is an ASCII digit.

@@ -121,14 +121,51 @@ func decryptAndValidateMKAC(mkacHex string, isVariantLMK bool) ([]byte, error) {
 	return clearMKAC, nil
 }
 
-// parseMKAC parses the MK-AC field from the input byte slice.
-func parseMKAC(input []byte, index *int) ([]byte, error) {
-	mkacHex, isVariantLMK, err := readMKACHex(input, index)
-	if err != nil {
-		return nil, err
+// parseMKAC parses the MK-AC field from the input byte slice, supporting Thales 'S'
+// Key Blocks (usage E0), Variant 'U'+32H, and legacy untagged 32H under key type 109.
+func parseMKAC(input []byte, index *int) (UnwrappedLMKKey, error) {
+	if len(input) <= *index {
+		return UnwrappedLMKKey{}, errorcodes.Err15
 	}
 
-	return decryptAndValidateMKAC(mkacHex, isVariantLMK)
+	if input[*index] == thalesKeyBlockScheme {
+		policy := LMKKeyPolicy{
+			AllowedUsages: []string{"E0"},
+			AllowedAlgs:   "DT",
+			AllowedModes:  "BCGVXN",
+			ParityErr:     errorcodes.Err10,
+		}
+
+		mkacKey, rest, err := readLMKKey("KQ", "MK-AC", input[*index:], policy, "")
+		if err != nil {
+			return UnwrappedLMKKey{}, err
+		}
+
+		if len(mkacKey.ClearKey) != doubleKeyLength {
+			return UnwrappedLMKKey{}, errorcodes.ErrA5
+		}
+
+		*index = len(input) - len(rest)
+
+		return mkacKey, nil
+	}
+
+	mkacHex, isVariantLMK, err := readMKACHex(input, index)
+	if err != nil {
+		return UnwrappedLMKKey{}, err
+	}
+
+	clearMKAC, err := decryptAndValidateMKAC(mkacHex, isVariantLMK)
+	if err != nil {
+		return UnwrappedLMKKey{}, err
+	}
+
+	scheme := byte('0')
+	if isVariantLMK {
+		scheme = 'U'
+	}
+
+	return UnwrappedLMKKey{ClearKey: clearMKAC, Scheme: scheme}, nil
 }
 
 // parseTransactionData parses the Transaction Data field from the input byte slice.
@@ -186,7 +223,7 @@ func parseKQInput(input []byte) (*kqInput, error) {
 	}
 	index += 2 // Move past mode and scheme
 
-	clearMKAC, err := parseMKAC(input, &index)
+	mkacKey, err := parseMKAC(input, &index)
 	if err != nil {
 		return nil, err
 	}
@@ -221,10 +258,25 @@ func parseKQInput(input []byte) (*kqInput, error) {
 		return nil, err
 	}
 
+	lmkID, tail, err := parseOptionalLMKID("KQ", input[index:])
+	if err != nil {
+		return nil, err
+	}
+
+	if len(tail) > 0 {
+		logError("KQ: unexpected trailing data")
+
+		return nil, errorcodes.Err15
+	}
+
+	if _, _, err := validateLMKContext("KQ", lmkID, mkacKey); err != nil {
+		return nil, err
+	}
+
 	return &kqInput{
 		mode:            mode,
 		scheme:          scheme,
-		clearMKAC:       clearMKAC,
+		clearMKAC:       mkacKey.ClearKey,
 		panPsn:          panPsn,
 		atc:             atc,
 		un:              un,
