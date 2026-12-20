@@ -28,6 +28,11 @@ func TestExecuteCY(t *testing.T) {
 			wantErr: errorcodes.Err01,
 		},
 		{
+			name:    "Bad parity U-prefixed CVK",
+			input:   "U0023456789ABCDEFFEDCBA9876543210" + "251" + "1234567890123456" + ";" + "2212" + "999",
+			wantErr: errorcodes.Err10,
+		},
+		{
 			name:    "Too short input",
 			input:   "31",
 			want:    "",

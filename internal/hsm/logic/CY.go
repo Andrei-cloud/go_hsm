@@ -59,8 +59,6 @@ func ExecuteCY(input []byte) ([]byte, error) {
 			return nil, errorcodes.Err10
 		}
 		clearCVK = decryptedCVK
-		// ensure DES odd parity on CVK for calculation
-		clearCVK = cryptoutils.FixKeyParity(clearCVK)
 		logDebug(fmt.Sprintf("CY: Decrypted CVK value: %s", common.FormatData(clearCVK)))
 	} else {
 		// Case 2: Not 'U' prefixed - means a PAIR OF ENCRYPTED SINGLE-LENGTH CVKs is PROVIDED.
@@ -140,8 +138,6 @@ func ExecuteCY(input []byte) ([]byte, error) {
 
 		logInfo("CY: Combining key components.")
 		clearCVK = slices.Concat(decryptedCVKA, decryptedCVKB)
-		// ensure DES odd parity on combined CVK for calculation
-		clearCVK = cryptoutils.FixKeyParity(clearCVK)
 		logDebug(fmt.Sprintf("CY: Combined CVK value: %s", common.FormatData(clearCVK)))
 	}
 
