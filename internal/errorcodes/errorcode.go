@@ -47,6 +47,8 @@ var (
 	Err41 = HSMError{"41", "Internal hardware/software error: bad RAM, invalid error codes, etc."}
 	Err42 = HSMError{"42", "DES failure"}
 	Err43 = HSMError{"43", "RSA Key Generation Failure"}
+	//nolint:errname // Matches Thales payShield two-character error code naming across this catalog.
+	Err46 = HSMError{"46", "Invalid tag for encrypted PIN"}
 	Err47 = HSMError{"47", "Algorithm not licensed"}
 	Err49 = HSMError{"49", "Private key error, report to supervisor"}
 	Err51 = HSMError{"51", "Invalid message header"}

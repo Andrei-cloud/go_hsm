@@ -73,7 +73,7 @@ func TestWrapUnwrapWithOptionalBlocks(t *testing.T) {
 		KeyContext:     0,
 	}
 
-	opt := keyblocklmk.OptionalBlock{Tag: "0A", Value: []byte{0xAA, 0xBB}}
+	opt := keyblocklmk.OptionalBlock{Tag: "00", Value: []byte("L")}
 	plainKey := []byte{0x10, 0x20, 0x30}
 
 	block, err := keyblocklmk.WrapKeyBlock(
@@ -84,6 +84,16 @@ func TestWrapUnwrapWithOptionalBlocks(t *testing.T) {
 	)
 	if err != nil {
 		t.Fatalf("WrapKeyBlock with optional failed: %v", err)
+	}
+
+	// Verify optional block uses Thales/TR-31 2-char hex total length ("00" + "05" + "L").
+	if gotOpt := string(block[17:22]); gotOpt != "0005L" {
+		t.Fatalf("optional block wire bytes = %q, want %q", gotOpt, "0005L")
+	}
+
+	// Verify total length header includes optional block (16 + 5 + 32 + 16 = 69).
+	if gotLen := string(block[2:6]); gotLen != "0069" {
+		t.Fatalf("declared block length = %q, want %q", gotLen, "0069")
 	}
 
 	unHdr, plaintext, err := keyblocklmk.UnwrapKeyBlock(keyblocklmk.DefaultTestAESLMK, block)

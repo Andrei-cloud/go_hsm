@@ -68,9 +68,11 @@ func TestThalesKeyBlockFormat(t *testing.T) {
 		t.Errorf("Version field: got %c, want '1'", headerBytes[0])
 	}
 
-	// Verify key block length field (bytes 1-4) is 4 ASCII digits.
+	// Verify key block length field (bytes 1-4) is 4 ASCII digits matching body length.
 	lengthField := string(headerBytes[1:5])
-	t.Logf("Length field: %s", lengthField)
+	if lengthField != "0064" {
+		t.Errorf("Length field: got %s, want 0064", lengthField)
+	}
 
 	// Verify key usage (bytes 5-6).
 	usageField := string(headerBytes[5:7])
