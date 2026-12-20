@@ -21,7 +21,12 @@ const (
 	testPrimaryKeyBlockID   = "01"
 	testSecondaryKeyBlockID = "02"
 	testAESKeyLen32         = 32
+	testByteModulo          = 256
+	testRandStep            = 11
+	testRandSeed            = 0x5A
 )
+
+var errInvalidRandomByteLen = errors.New("invalid random byte length")
 
 // SetupTestLMKProvider sets LMKProviderInstance to a deterministic test provider for unit tests.
 // The test provider uses a fixed variant LMK ("00"), the default AES-256 key-block LMK ("01"),
@@ -54,6 +59,18 @@ func SetupTestLMKProvider() error {
 			return encryptedKey, nil
 		},
 		RandomKey: testRandomKey,
+		RandomBytes: func(length int) ([]byte, error) {
+			if length <= 0 {
+				return nil, errInvalidRandomByteLen
+			}
+
+			out := make([]byte, length)
+			for idx := range length {
+				out[idx] = byte((idx*testRandStep + testRandSeed) % testByteModulo)
+			}
+
+			return out, nil
+		},
 		FirmwareVersion: func() (string, error) {
 			return testFirmwareVersion, nil
 		},

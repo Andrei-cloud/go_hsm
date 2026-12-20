@@ -25,6 +25,7 @@ type LMKProvider struct {
 	EncryptUnderLMK func(plainKey []byte, keyType string, schemeTag byte) ([]byte, error)
 	DecryptUnderLMK func(encryptedKey []byte, keyType string, schemeTag byte) ([]byte, error)
 	RandomKey       func(length int) ([]byte, error)
+	RandomBytes     func(length int) ([]byte, error)
 	FirmwareVersion func() (string, error)
 	// EncryptPINUnderLMK / DecryptPINUnderLMK move a PIN to and from encryption under
 	// LMK pair 02-03, bound to the 12-digit account number. They answer an
@@ -66,6 +67,15 @@ func (lmkProviderProxy) RandomKey(length int) ([]byte, error) {
 	}
 
 	return randomKey(length)
+}
+
+func (lmkProviderProxy) RandomBytes(length int) ([]byte, error) {
+	p := GetLMKProvider()
+	if p.RandomBytes != nil {
+		return p.RandomBytes(length)
+	}
+
+	return randomBytes(length)
 }
 
 func (lmkProviderProxy) FirmwareVersion() (string, error) {
@@ -162,6 +172,7 @@ func defaultLMKProvider() LMKProvider {
 		EncryptUnderLMK:            encryptUnderLMK,
 		DecryptUnderLMK:            decryptUnderLMK,
 		RandomKey:                  randomKey,
+		RandomBytes:                randomBytes,
 		FirmwareVersion:            firmwareVersion,
 		EncryptPINUnderLMK:         encryptPINUnderLMK,
 		DecryptPINUnderLMK:         decryptPINUnderLMK,

@@ -13,7 +13,24 @@ import (
 var (
 	errFirmwareVersionUnavailable = errors.New("failed to get firmware version")
 	errEmptyFirmwareVersion       = errors.New("empty firmware version")
+	errReadRandomBytes            = errors.New("failed to read random bytes")
+	errRandomBytesMismatch        = errors.New("random bytes length mismatch")
 )
+
+// randomBytes asks the host for length uniform bytes from its CSPRNG without DES parity.
+func randomBytes(length int) ([]byte, error) {
+	buf := wasmRandomBytes(uint32(length)) //nolint:gosec // small key/padding lengths.
+	if buf == 0 {
+		return nil, errReadRandomBytes
+	}
+
+	raw := hsmplugin.Buffer(buf).ToBytes()
+	if len(raw) != length {
+		return nil, errRandomBytesMismatch
+	}
+
+	return append([]byte(nil), raw...), nil
+}
 
 func randomKey(length int) ([]byte, error) {
 	buf := wasmRandomKey(uint32(length))

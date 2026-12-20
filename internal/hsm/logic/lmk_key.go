@@ -691,3 +691,49 @@ func parseRawOptionalBlocks(cmd string, data []byte, count int) ([]byte, []byte,
 
 	return append([]byte(nil), data[:offset]...), data[offset:], nil
 }
+
+// parseLMKIDAndKeyBlockAttrs parses optional '%' LMK ID and '#' Key Block Attributes in either order,
+// rejecting unexpected trailing bytes.
+func parseLMKIDAndKeyBlockAttrs(
+	cmd string,
+	rest []byte,
+	expectAlgorithm bool,
+) (string, *KeyBlockAttributes, error) {
+	var (
+		lmkID string
+		attrs *KeyBlockAttributes
+	)
+
+	for len(rest) > 0 {
+		switch rest[0] {
+		case kbLMKIDFlag:
+			if lmkID != "" {
+				return "", nil, errorcodes.Err15
+			}
+
+			parsedID, tail, err := parseOptionalLMKID(cmd, rest)
+			if err != nil {
+				return "", nil, err
+			}
+
+			lmkID, rest = parsedID, tail
+		case kbAttrDelimiter:
+			if attrs != nil {
+				return "", nil, errorcodes.Err15
+			}
+
+			parsed, tail, err := parseKeyBlockAttributes(cmd, rest, expectAlgorithm)
+			if err != nil {
+				return "", nil, err
+			}
+
+			attrs, rest = &parsed, tail
+		default:
+			logError(cmd + ": unexpected trailing data")
+
+			return "", nil, errorcodes.Err15
+		}
+	}
+
+	return lmkID, attrs, nil
+}

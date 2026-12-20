@@ -23,6 +23,8 @@ func wasmLogDebug(_ string) {}
 
 func wasmRandomKey(_ uint32) uint64 { return 0 }
 
+func wasmRandomBytes(_ uint32) uint64 { return 0 }
+
 func wasmFirmwareVersion() uint64 { return 0 }
 
 func wasmEncryptPINUnderLMK(_, _, _, _ uint32) uint64 { return 0 }

@@ -152,3 +152,51 @@ func sealKeyBlock(cmd string, zmk, key []byte, keyType string) (string, error) {
 	// the standard's examples send upper case, and a peer may compare it as text.
 	return block[:keyBlockFixedHeaderLength] + strings.ToUpper(block[keyBlockFixedHeaderLength:]), nil
 }
+
+// sealKeyBlockWithHeader wraps clearKey in a TR-31 version-B key block under clearZMK
+// using the supplied usage, algorithm, mode of use, key version, and exportability.
+func sealKeyBlockWithHeader(cmd string, zmk, key []byte, hdr KeyBlockHeader) (string, error) {
+	if hdr.Algorithm != 'T' && hdr.Algorithm != 'D' {
+		logError(cmd + ": TR-31 version B under TDES ZMK only supports DES/TDES keys")
+
+		return "", errorcodes.ErrA7
+	}
+
+	alg := tr31.ENC_ALGORITHM_TRIPLE_DES
+	if hdr.Algorithm == 'D' {
+		alg = tr31.ENC_ALGORITHM_DES
+	}
+
+	kvn := hdr.KeyVersionNum
+	if kvn == "" {
+		kvn = "00"
+	}
+
+	exp := string(hdr.Exportability)
+	if hdr.Exportability == 0 {
+		exp = "N"
+	}
+
+	header, err := tr31.NewHeader(keyBlockVersion, hdr.KeyUsage, alg, string(hdr.ModeOfUse), kvn, exp)
+	if err != nil {
+		logError(cmd + ": invalid TR-31 key block header")
+
+		return "", errorcodes.ErrB2
+	}
+
+	keyBlock, err := tr31.NewKeyBlock(zmk, header)
+	if err != nil {
+		logError(cmd + ": ZMK cannot seal TR-31 key block")
+
+		return "", errorcodes.ErrB2
+	}
+
+	block, err := keyBlock.Wrap(key, nil)
+	if err != nil {
+		logError(cmd + ": TR-31 key block wrap failed")
+
+		return "", errorcodes.ErrB2
+	}
+
+	return block[:keyBlockFixedHeaderLength] + strings.ToUpper(block[keyBlockFixedHeaderLength:]), nil
+}

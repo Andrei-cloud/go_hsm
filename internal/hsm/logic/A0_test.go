@@ -64,13 +64,22 @@ func TestExecuteA0(t *testing.T) {
 					'U',
 					'T',
 				}, // mode='1', keyType='000', keyScheme='U', ZMK scheme='T'.
-				[]byte( // 48 hex chars for ZMK.
-					"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+				[]byte( // 48 hex chars for odd-parity triple-length ZMK (0xFE has 7 bits).
+					"FEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFEFE",
 				)...),
 			expectedResponse: []byte(
 				"A100U" + "0102030405060708090a0b0c0d0e0f10" + "U" + "0102030405060708090a0b0c0d0e0f10" + "010203040506",
 			), // Placeholder response.
 			expectedError: nil,
+		},
+		{
+			name: "With Bad Parity ZMK",
+			input: append(
+				[]byte{'1', '0', '0', '0', 'U', 'T'},
+				[]byte("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF")...,
+			),
+			expectedResponse: nil,
+			expectedError:    errorcodes.Err10,
 		},
 	}
 

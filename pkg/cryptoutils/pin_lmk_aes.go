@@ -40,6 +40,26 @@ const (
 // ErrPINUnderLMKTag is returned when a Key-Block LMK encrypted PIN does not carry the 'J' + 32H format.
 var ErrPINUnderLMKTag = errors.New("pin under lmk: invalid tag for encrypted PIN")
 
+// AESKeyCV computes the official AES Key Check Value (AES-CMAC of 16 zero bytes)
+// and returns the leftmost hexDigits uppercase ASCII hex characters (1..32).
+func AESKeyCV(aesKey []byte, hexDigits int) ([]byte, error) {
+	if hexDigits <= 0 || hexDigits > aesPINHexLen {
+		return nil, ErrPINUnderLMKInvalid
+	}
+
+	var zeroBlock [aes.BlockSize]byte
+
+	mac, err := aesPINCMAC(aesKey, zeroBlock[:])
+	if err != nil {
+		return nil, err
+	}
+	defer clear(mac)
+
+	hexMAC := strings.ToUpper(hex.EncodeToString(mac))
+
+	return []byte(hexMAC[:hexDigits]), nil
+}
+
 // EncryptPINUnderAESLMK encrypts a clear PIN (4-12 digits) under an AES-256 key-block LMK,
 // bound to the 12-digit account number, returning payShield v3.4 "'J' + 32H" format.
 //

@@ -12,8 +12,6 @@ const (
 	takKeyType = "003" // TAK, LMK pair 16-17
 
 	haDelimiter     = ';'
-	haLMKIDFlag     = '%'
-	haLMKIDLen      = 2
 	haSchemeDefault = '0'
 	haReserved      = '0' // the reserved field after the two key schemes; must be '0'
 )
@@ -30,6 +28,12 @@ const (
 func ExecuteHA(input []byte) ([]byte, error) {
 	logInfo("HA: Starting TAK generation.")
 
+	if len(input) > 0 && input[0] == thalesKeyBlockScheme {
+		logError("HA: key block LMK is not supported by HA (variant LMK only)")
+
+		return nil, errorcodes.ErrA1
+	}
+
 	scheme, encTMK, rest, err := readKeyUnderLMK(input)
 	if err != nil {
 		logError("HA: Invalid TMK")
@@ -37,9 +41,15 @@ func ExecuteHA(input []byte) ([]byte, error) {
 		return nil, err
 	}
 
-	tmkScheme, lmkScheme, err := readHASchemes(rest)
+	tmkScheme, lmkScheme, lmkID, err := readHASchemes(rest)
 	if err != nil {
 		return nil, err
+	}
+
+	if lmkID != "" {
+		if _, _, err := validateVariantLMKContext("HA", lmkID); err != nil {
+			return nil, err
+		}
 	}
 
 	tmk, err := LMKProviderInstance.DecryptUnderLMK(encTMK, tmkKeyType, scheme)
@@ -85,7 +95,7 @@ func ExecuteHA(input []byte) ([]byte, error) {
 // readHASchemes reads HA's optional fields after the TMK: ';' + key scheme under TMK +
 // key scheme under LMK + a reserved field that must be '0', and '%' + LMK identifier. A
 // missing scheme, or '0', means 'X' under the TMK and 'U' under the LMK.
-func readHASchemes(data []byte) (byte, byte, error) {
+func readHASchemes(data []byte) (byte, byte, string, error) {
 	tmkScheme, lmkScheme := byte('X'), byte('U')
 
 	if len(data) > 0 && data[0] == haDelimiter {
@@ -93,33 +103,40 @@ func readHASchemes(data []byte) (byte, byte, error) {
 		if len(data) < fieldsLen {
 			logError("HA: Incomplete key scheme fields")
 
-			return 0, 0, errorcodes.Err15
+			return 0, 0, "", errorcodes.Err15
 		}
 
 		if data[3] != haReserved {
 			logError("HA: Reserved field is not '0'")
 
-			return 0, 0, errorcodes.Err15
+			return 0, 0, "", errorcodes.Err15
 		}
 
 		var err error
 
 		if tmkScheme, err = haScheme(data[1], tmkScheme, readZoneScheme); err != nil {
-			return 0, 0, err
+			return 0, 0, "", err
 		}
 
 		if lmkScheme, err = haScheme(data[2], lmkScheme, readLMKScheme); err != nil {
-			return 0, 0, err
+			return 0, 0, "", err
 		}
 
 		data = data[fieldsLen:]
 	}
 
-	if err := skipHALMKID(data); err != nil {
-		return 0, 0, err
+	lmkID, rest, err := parseOptionalLMKID("HA", data)
+	if err != nil {
+		return 0, 0, "", err
 	}
 
-	return tmkScheme, lmkScheme, nil
+	if len(rest) > 0 {
+		logError("HA: Unexpected trailing data")
+
+		return 0, 0, "", errorcodes.Err15
+	}
+
+	return tmkScheme, lmkScheme, lmkID, nil
 }
 
 // haScheme returns def for the default scheme '0', otherwise the scheme once check
@@ -134,26 +151,4 @@ func haScheme(scheme, def byte, check func(string, []byte, int) (byte, error)) (
 	}
 
 	return scheme, nil
-}
-
-// skipHALMKID accepts an optional '%' + LMK identifier and nothing after it.
-func skipHALMKID(data []byte) error {
-	if len(data) > 0 && data[0] == haLMKIDFlag {
-		data = data[1:]
-		if len(data) < haLMKIDLen {
-			logError("HA: Incomplete LMK identifier")
-
-			return errorcodes.Err15
-		}
-
-		data = data[haLMKIDLen:]
-	}
-
-	if len(data) > 0 {
-		logError("HA: Unexpected trailing data")
-
-		return errorcodes.Err15
-	}
-
-	return nil
 }
