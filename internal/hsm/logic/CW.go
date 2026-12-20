@@ -4,6 +4,7 @@ package logic
 import (
 	"bytes"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"slices"
 
@@ -12,205 +13,229 @@ import (
 	"github.com/andrei-cloud/go_hsm/pkg/cryptoutils"
 )
 
-// ExecuteCW executes the CW command to generate a CVV.
+const (
+	cvkVariantKeyType = "402"
+	cvkSingleHexLen   = 16
+	cvkDoubleHexLen   = 32
+	cvvMinPANLen      = 13
+	cvvMaxPANLen      = 19
+	cvvExpDateLen     = 4
+	cvvServCodeLen    = 3
+	cvvCodeLen        = 3
+	cwMinDataAfterKey = cvvMinPANLen + 1 + cvvExpDateLen + cvvServCodeLen
+	cyMinDataAfterKey = cvvCodeLen + 1 + 1 + cvvExpDateLen + cvvServCodeLen
+)
+
+// ExecuteCW executes the CW command to generate a CVV under either a Variant LMK CVK
+// ('U'+32H or paired 16H+16H) or a Thales 'S' Key-Block CVK.
 func ExecuteCW(input []byte) ([]byte, error) {
 	logInfo("CW: Starting CVV generation.")
-	logDebug(
-		fmt.Sprintf("CW: Input data: %s", common.FormatData(input)),
-	)
+	logDebug("CW: Input data: " + common.FormatData(input))
 
-	var cvkHexStr string
-	var panStartIndex int
-	var clearCVK []byte // This will hold the CVK after potential decryption.
-
-	// Minimum data length after key part: PAN_hex (13..19) + ';' (1) + expDate (4) + servCode (3) = 9 bytes.
-	const minDataLengthAfterKey = 13 + 1 + 4 + 3
-
-	if len(input) > 0 && input[0] == 'U' {
-		// Case 1: 'U' prefixed - means an ENCRYPTED DOUBLE-LENGTH CVK is provided.
-		// Format: U<32H_encrypted_CVK> + PAN_data...
-		logInfo("CW: Processing double-length encrypted CVK.")
-		// Min length: 1('U') + 32(EncCVK_hex) + minDataLengthAfterKey
-		if len(input) < 1+32+minDataLengthAfterKey {
-			logError("CW: Input data too short for double-length CVK")
-			return nil, errorcodes.Err15
-		}
-		cvkHexStr = string(input[1 : 1+32])
-		panStartIndex = 1 + 32
-		logDebug(fmt.Sprintf("CW: Encrypted CVK (hex): %s", cvkHexStr))
-
-		encryptedCVKBytes, err := hex.DecodeString(cvkHexStr)
-		if err != nil {
-			logError("CW: Invalid CVK format")
-			return nil, errorcodes.Err15
-		}
-
-		logInfo("CW: Decrypting CVK under LMK.")
-		// Key Type "402" for CVK, Scheme 'U' for double-length key.
-		decryptedCVK, err := LMKProviderInstance.DecryptUnderLMK(encryptedCVKBytes, "402", 'U')
-		if err != nil {
-			logError(fmt.Sprintf("CW: CVK decryption failed: %v", err))
-			if hsmErr, ok := err.(errorcodes.HSMError); ok {
-				return nil, hsmErr
-			}
-
-			return nil, errorcodes.Err10
-		}
-		clearCVK = decryptedCVK
-		logDebug(
-			fmt.Sprintf("CW: Decrypted CVK: %s", common.FormatData(clearCVK)),
-		)
-	} else {
-		// Case 2: Not 'U' prefixed - means a PAIR OF ENCRYPTED SINGLE-LENGTH CVKs is PROVIDED.
-		// Format: <16H_encrypted_CVKA><16H_encrypted_CVKB> + PAN_data...
-		logInfo("CW: Processing CVK key pair.")
-		// Min length: 16(EncCVKA_hex) + 16(EncCVKB_hex) + minDataLengthAfterKey
-		if len(input) < 16+16+minDataLengthAfterKey {
-			logError("CW: Input data too short for CVK pair")
-			return nil, errorcodes.Err15
-		}
-
-		cvkaHexStr := string(input[0:16])
-		cvkbHexStr := string(input[16:32])
-		panStartIndex = 32 // Data starts after the 32 hex chars of the key pair.
-
-		logDebug(fmt.Sprintf("CW: CVKA encrypted (hex): %s", cvkaHexStr))
-		logDebug(fmt.Sprintf("CW: CVKB encrypted (hex): %s", cvkbHexStr))
-
-		encryptedCVKABytes, err := hex.DecodeString(cvkaHexStr)
-		if err != nil {
-			logError("CW: Invalid CVKA format")
-			return nil, errorcodes.Err15
-		}
-
-		encryptedCVKBBytes, err := hex.DecodeString(cvkbHexStr)
-		if err != nil {
-			logError("CW: Invalid CVKB format")
-			return nil, errorcodes.Err15
-		}
-
-		logInfo("CW: Decrypting CVKA under LMK.")
-		// Key Type "402" for CVK, Scheme 'X' for single-length key.
-		decryptedCVKA, err := LMKProviderInstance.DecryptUnderLMK(encryptedCVKABytes, "402", 'X')
-		if err != nil {
-			logError(fmt.Sprintf("CW: CVKA decryption failed: %v", err))
-			if hsmErr, ok := err.(errorcodes.HSMError); ok {
-				return nil, hsmErr
-			}
-
-			return nil, errorcodes.Err10
-		}
-
-		logInfo("CW: Verifying CVKA parity.")
-		if !cryptoutils.CheckKeyParity(decryptedCVKA) {
-			logError("CW: CVKA parity check failed")
-
-			return nil, errorcodes.Err10
-		}
-		logDebug(fmt.Sprintf("CW: CVKA decrypted value: %s", common.FormatData(decryptedCVKA)))
-		if len(decryptedCVKA) != 8 {
-			logError(fmt.Sprintf("CW: CVKA incorrect length: %d bytes", len(decryptedCVKA)))
-
-			return nil, errorcodes.Err10
-		}
-
-		logInfo("CW: Decrypting CVKB under LMK.")
-		decryptedCVKB, err := LMKProviderInstance.DecryptUnderLMK(encryptedCVKBBytes, "402", 'X')
-		if err != nil {
-			logError(fmt.Sprintf("CW: CVKB decryption failed: %v", err))
-			if hsmErr, ok := err.(errorcodes.HSMError); ok {
-				return nil, hsmErr
-			}
-
-			return nil, errorcodes.Err10
-		}
-		logInfo("CW: Verifying CVKB parity.")
-		if !cryptoutils.CheckKeyParity(decryptedCVKB) {
-			logError("CW: CVKB parity check failed")
-
-			return nil, errorcodes.Err10
-		}
-		logDebug(fmt.Sprintf("CW: CVKB decrypted value: %s", common.FormatData(decryptedCVKB)))
-		if len(decryptedCVKB) != 8 {
-			logError(fmt.Sprintf("CW: CVKB incorrect length: %d bytes", len(decryptedCVKB)))
-			return nil, errorcodes.Err10
-		}
-
-		logInfo("CW: Combining key components.")
-		// combining CVKA and CVKB into a double-length CVK.
-		clearCVK = slices.Concat(decryptedCVKA, decryptedCVKB)
-		logDebug(fmt.Sprintf("CW: Combined CVK value: %s", common.FormatData(clearCVK)))
+	cvkKey, remainingData, err := readCVK("CW", "BCG", cwMinDataAfterKey, input)
+	if err != nil {
+		return nil, err
 	}
 
-	logInfo("CW: Validating final CVK.")
-	logDebug(fmt.Sprintf("CW: Final CVK value: %s", common.FormatData(clearCVK)))
+	panHexStr, expDateStr, servCodeStr, tail, err := parseCVVCardData("CW", remainingData, true)
+	if err != nil {
+		return nil, err
+	}
 
-	// CVK for Visa CVV must be 16 bytes (double-length DES key).
-	if len(clearCVK) != 16 {
-		logError(fmt.Sprintf("CW: CVK incorrect length: %d bytes, expected 16", len(clearCVK)))
-		return nil, errorcodes.Err27
+	if err := validateCVVTrailingLMK("CW", tail, cvkKey); err != nil {
+		return nil, err
+	}
+
+	cvvValueBytes, err := cryptoutils.GetVisaCVV(panHexStr, expDateStr, servCodeStr, cvkKey.ClearKey)
+	if err != nil {
+		logDebug(fmt.Sprintf("CW: Error calculating CVV: %v", err))
+
+		return nil, errorcodes.Err42
+	}
+
+	response := slices.Concat([]byte("CX00"), cvvValueBytes)
+	logDebug("CW: Final response: " + common.FormatData(response))
+
+	return response, nil
+}
+
+// readCVK parses a CVK under either Thales Key Block ('S'), double-length Variant ('U'+32H),
+// or paired single-length Variant (16H+16H) under key type "402".
+func readCVK(cmd, allowedModes string, minAfterKey int, input []byte) (UnwrappedLMKKey, []byte, error) {
+	if len(input) == 0 {
+		logError(cmd + ": empty input")
+
+		return UnwrappedLMKKey{}, nil, errorcodes.Err15
+	}
+
+	if input[0] == thalesKeyBlockScheme {
+		return readKeyBlockCVK(cmd, allowedModes, input)
+	}
+
+	if input[0] == 'U' {
+		return readDoubleVariantCVK(cmd, minAfterKey, input)
+	}
+
+	return readPairedVariantCVK(cmd, minAfterKey, input)
+}
+
+func readKeyBlockCVK(cmd, allowedModes string, input []byte) (UnwrappedLMKKey, []byte, error) {
+	policy := LMKKeyPolicy{
+		AllowedUsages: []string{"C0", "11", "12", "13"},
+		AllowedAlgs:   "DT",
+		AllowedModes:  allowedModes,
+		ParityErr:     errorcodes.Err10,
+	}
+
+	cvkKey, rest, err := readLMKKey(cmd, "CVK", input, policy, "")
+	if err != nil {
+		return UnwrappedLMKKey{}, nil, err
+	}
+
+	if len(cvkKey.ClearKey) != doubleKeyLength {
+		logError(fmt.Sprintf("%s: CVK key block length %d incompatible (need 16 bytes)", cmd, len(cvkKey.ClearKey)))
+
+		return UnwrappedLMKKey{}, nil, errorcodes.ErrA5
+	}
+
+	return cvkKey, rest, nil
+}
+
+func readDoubleVariantCVK(cmd string, minAfterKey int, input []byte) (UnwrappedLMKKey, []byte, error) {
+	if len(input) < 1+cvkDoubleHexLen+minAfterKey {
+		logError(cmd + ": Input data too short for double-length CVK")
+
+		return UnwrappedLMKKey{}, nil, errorcodes.Err15
+	}
+
+	encryptedCVK, err := hex.DecodeString(string(input[1 : 1+cvkDoubleHexLen]))
+	if err != nil {
+		logError(cmd + ": Invalid CVK format")
+
+		return UnwrappedLMKKey{}, nil, errorcodes.Err15
+	}
+
+	clearCVK, err := LMKProviderInstance.DecryptUnderLMK(encryptedCVK, cvkVariantKeyType, 'U')
+	if err != nil {
+		logError(fmt.Sprintf("%s: CVK decryption failed: %v", cmd, err))
+
+		if hsmErr, ok := errors.AsType[errorcodes.HSMError](err); ok {
+			return UnwrappedLMKKey{}, nil, hsmErr
+		}
+
+		return UnwrappedLMKKey{}, nil, errorcodes.Err10
+	}
+
+	if len(clearCVK) != doubleKeyLength {
+		return UnwrappedLMKKey{}, nil, errorcodes.Err27
 	}
 
 	if !cryptoutils.CheckKeyParity(clearCVK) {
-		logError("CW: Final CVK parity check failed")
+		logError(cmd + ": Final CVK parity check failed")
+
+		return UnwrappedLMKKey{}, nil, errorcodes.Err10
+	}
+
+	return UnwrappedLMKKey{ClearKey: clearCVK, Scheme: 'U'}, input[1+cvkDoubleHexLen:], nil
+}
+
+func readPairedVariantCVK(cmd string, minAfterKey int, input []byte) (UnwrappedLMKKey, []byte, error) {
+	if len(input) < cvkDoubleHexLen+minAfterKey {
+		logError(cmd + ": Input data too short for CVK pair")
+
+		return UnwrappedLMKKey{}, nil, errorcodes.Err15
+	}
+
+	cvka, err := decryptSingleCVKPart(cmd, "CVKA", input[:cvkSingleHexLen])
+	if err != nil {
+		return UnwrappedLMKKey{}, nil, err
+	}
+
+	cvkb, err := decryptSingleCVKPart(cmd, "CVKB", input[cvkSingleHexLen:cvkDoubleHexLen])
+	if err != nil {
+		return UnwrappedLMKKey{}, nil, err
+	}
+
+	clearCVK := slices.Concat(cvka, cvkb)
+
+	return UnwrappedLMKKey{ClearKey: clearCVK, Scheme: 'X'}, input[cvkDoubleHexLen:], nil
+}
+
+func decryptSingleCVKPart(cmd, label string, hexPart []byte) ([]byte, error) {
+	encPart, err := hex.DecodeString(string(hexPart))
+	if err != nil {
+		logError(cmd + ": Invalid " + label + " format")
+
+		return nil, errorcodes.Err15
+	}
+
+	clearPart, err := LMKProviderInstance.DecryptUnderLMK(encPart, cvkVariantKeyType, 'X')
+	if err != nil {
+		logError(fmt.Sprintf("%s: %s decryption failed: %v", cmd, label, err))
+
+		if hsmErr, ok := errors.AsType[errorcodes.HSMError](err); ok {
+			return nil, hsmErr
+		}
+
 		return nil, errorcodes.Err10
 	}
-	logInfo("CW: CVK validation successful.")
 
-	// Data after CVK part.
-	logInfo("CW: Processing card data.")
-	remainingData := input[panStartIndex:]
-	logDebug(fmt.Sprintf("CW: Card data input: %s", common.FormatData(remainingData)))
+	if !cryptoutils.CheckKeyParity(clearPart) || len(clearPart) != singleKeyLength {
+		logError(cmd + ": " + label + " parity or length check failed")
 
-	panDelimiterIndex := bytes.IndexByte(remainingData, ';')
-	if panDelimiterIndex == -1 || panDelimiterIndex == 0 {
-		logError("CW: Invalid PAN format - missing delimiter")
-		return nil, errorcodes.Err15
+		return nil, errorcodes.Err10
 	}
 
-	// cryptoutils.GetVisaCVV expects PAN as a hex string.
-	panHexStr := string(remainingData[:panDelimiterIndex])
-	panLength := len(panHexStr)
-	if panLength < 13 || panLength > 19 {
-		logError(fmt.Sprintf("CW: Invalid PAN length: %d, must be between 13 and 19", panLength))
-		return nil, errorcodes.Err15
-	}
-	logDebug(fmt.Sprintf("CW: PAN value: %s, length: %d", panHexStr, panLength))
+	return clearPart, nil
+}
 
-	// Expected data after PAN (hex) + ';': 4N (expDate) + 3N (servCode) = 7 bytes.
-	if len(remainingData) < panDelimiterIndex+1+4+3 {
-		logError("CW: Missing expiry date or service code")
-		return nil, errorcodes.Err15
+func parseCVVCardData(cmd string, data []byte, enforcePANLen bool) (string, string, string, []byte, error) {
+	panDelimiterIndex := bytes.IndexByte(data, ';')
+	if panDelimiterIndex <= 0 {
+		logError(cmd + ": Invalid PAN format - missing delimiter")
+
+		return "", "", "", nil, errorcodes.Err15
 	}
 
-	expDateStr := string(remainingData[panDelimiterIndex+1 : panDelimiterIndex+1+4])
-	servCodeStr := string(remainingData[panDelimiterIndex+1+4 : panDelimiterIndex+1+4+3])
-	logDebug(fmt.Sprintf("CW: Expiry date: %s, Service code: %s", expDateStr, servCodeStr))
+	panHexStr := string(data[:panDelimiterIndex])
+	if enforcePANLen && (len(panHexStr) < cvvMinPANLen || len(panHexStr) > cvvMaxPANLen) {
+		logError(fmt.Sprintf("%s: Invalid PAN length: %d", cmd, len(panHexStr)))
 
-	logInfo("CW: Preparing CVK for CVV calculation.")
-	logDebug("Calculating CVV...")
-	// Calculate CVV using the utility function.
-	// PAN is passed as a hex string, expDate and servCode as digit strings
-	cvvValueBytes, err := cryptoutils.GetVisaCVV(
-		panHexStr,
-		expDateStr,
-		servCodeStr,
-		clearCVK,
-	)
+		return "", "", "", nil, errorcodes.Err15
+	}
+
+	afterDelim := panDelimiterIndex + 1
+	endCardData := afterDelim + cvvExpDateLen + cvvServCodeLen
+
+	if len(data) < endCardData {
+		logError(cmd + ": Missing expiry date or service code")
+
+		return "", "", "", nil, errorcodes.Err15
+	}
+
+	expDateStr := string(data[afterDelim : afterDelim+cvvExpDateLen])
+	servCodeStr := string(data[afterDelim+cvvExpDateLen : endCardData])
+
+	return panHexStr, expDateStr, servCodeStr, data[endCardData:], nil
+}
+
+func validateCVVTrailingLMK(cmd string, tail []byte, cvkKey UnwrappedLMKKey) error {
+	if len(tail) == 0 || tail[0] != kbLMKIDFlag {
+		return nil
+	}
+
+	lmkID, rest, err := parseOptionalLMKID(cmd, tail)
 	if err != nil {
-		logDebug(fmt.Sprintf("Error calculating CVV: %v", err))
-		// An error from GetVisaCVV could be due to various reasons (e.g., internal crypto error).
-		// Map to Err42 (DES failure) or a more general crypto error.
-		return nil, errorcodes.Err42
+		return err
 	}
-	logInfo("CW: CVV calculation complete.")
-	logDebug(fmt.Sprintf("CW: Generated CVV value: %s", common.FormatData(cvvValueBytes)))
 
-	// Format response: 'CX' + '00' + CVV
-	logInfo("CW: Formatting response.")
+	if len(rest) > 0 {
+		logError(cmd + ": unexpected trailing data after LMK identifier")
 
-	response := slices.Concat([]byte("CX00"), cvvValueBytes)
-	logDebug(fmt.Sprintf("CW: Final response: %s", common.FormatData(response)))
+		return errorcodes.Err15
+	}
 
-	return response, nil
+	_, _, err = validateLMKContext(cmd, lmkID, cvkKey)
+
+	return err
 }

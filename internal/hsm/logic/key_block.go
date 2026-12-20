@@ -72,20 +72,13 @@ func readKeyBlock(cmd string, data []byte) (string, []byte, error) {
 	return string(data[1 : 1+length]), data[1+length:], nil
 }
 
-// openKeyBlock opens block under the clear ZMK and checks that it may be
-// taken in as a key of keyType: its key usage, its algorithm and its mode of
-// use. It returns the clear key.
-func openKeyBlock(cmd string, zmk []byte, block, keyType string) ([]byte, error) {
-	_, accept, ok := keyBlockUsageFor(keyType)
-	if !ok {
-		logError(cmd + ": key type can't travel in a key block")
-		return nil, errorcodes.Err04
-	}
-
+// unwrapTR31KeyBlock unwraps a TR-31 block under clear ZMK and returns the clear key and header.
+func unwrapTR31KeyBlock(cmd string, zmk []byte, block string) ([]byte, *tr31.Header, error) {
 	keyBlock, err := tr31.NewKeyBlock(zmk, nil)
 	if err != nil {
 		logError(cmd + ": ZMK can't open a key block")
-		return nil, errorcodes.Err83
+
+		return nil, nil, errorcodes.Err83
 	}
 
 	key, err := keyBlock.Unwrap(block)
@@ -93,30 +86,141 @@ func openKeyBlock(cmd string, zmk []byte, block, keyType string) ([]byte, error)
 		var blockErr *tr31.KeyBlockError
 		if errors.As(err, &blockErr) && blockErr.Message == tr31.BlockErrorMacNotMatched {
 			logError(cmd + ": key block authentication failure")
-			return nil, errorcodes.ErrA4
+
+			return nil, nil, errorcodes.ErrA4
 		}
 
 		logError(cmd + ": key block format error")
-		return nil, errorcodes.Err83
+
+		return nil, nil, errorcodes.Err83
 	}
 
-	header := keyBlock.GetHeader()
+	return key, keyBlock.GetHeader(), nil
+}
+
+// openKeyBlock opens block under the clear ZMK and checks that it may be
+// taken in as a key of keyType: its key usage, its algorithm and its mode of
+// use. It returns the clear key.
+func openKeyBlock(cmd string, zmk []byte, block, keyType string) ([]byte, error) {
+	key, _, err := openKeyBlockForType(cmd, zmk, block, keyType)
+
+	return key, err
+}
+
+// openKeyBlockForType unwraps a TR-31 block and validates its attributes against keyType
+// (when keyType != "FFF") or general Thales Key-Block rules (when keyType == "FFF").
+func openKeyBlockForType(cmd string, zmk []byte, block, keyType string) ([]byte, KeyBlockHeader, error) {
+	if keyType == kbKeyTypeKeyBlock {
+		return openKeyBlockWithHeader(cmd, zmk, block)
+	}
+
+	_, accept, ok := keyBlockUsageFor(keyType)
+	if !ok {
+		logError(cmd + ": key type can't travel in a key block")
+
+		return nil, KeyBlockHeader{}, errorcodes.Err04
+	}
+
+	key, header, err := unwrapTR31KeyBlock(cmd, zmk, block)
+	if err != nil {
+		return nil, KeyBlockHeader{}, err
+	}
+
 	if !slices.Contains(accept, header.KeyUsage) {
 		logError(cmd + ": key block usage doesn't fit the key type")
-		return nil, errorcodes.ErrA6
+
+		return nil, KeyBlockHeader{}, errorcodes.ErrA6
 	}
 
 	if header.Algorithm != tr31.ENC_ALGORITHM_TRIPLE_DES {
 		logError(cmd + ": key block algorithm isn't TDES")
-		return nil, errorcodes.ErrA7
+
+		return nil, KeyBlockHeader{}, errorcodes.ErrA7
 	}
 
 	if _, modes := modeOfUseFor(header.KeyUsage); !slices.Contains(modes, header.ModeOfUse) {
 		logError(cmd + ": key block mode of use doesn't fit its usage")
-		return nil, errorcodes.ErrA8
+
+		return nil, KeyBlockHeader{}, errorcodes.ErrA8
 	}
 
-	return key, nil
+	kbHdr, err := tr31HeaderToKeyBlockHeader(cmd, header)
+	if err != nil {
+		return nil, KeyBlockHeader{}, err
+	}
+
+	return key, kbHdr, nil
+}
+
+// openKeyBlockWithHeader unwraps a TR-31 block under clear ZMK without a variant key type,
+// validating its header fields against Thales payShield Key-Block attribute rules.
+func openKeyBlockWithHeader(cmd string, zmk []byte, block string) ([]byte, KeyBlockHeader, error) {
+	key, header, err := unwrapTR31KeyBlock(cmd, zmk, block)
+	if err != nil {
+		return nil, KeyBlockHeader{}, err
+	}
+
+	kbHdr, err := tr31HeaderToKeyBlockHeader(cmd, header)
+	if err != nil {
+		return nil, KeyBlockHeader{}, err
+	}
+
+	return key, kbHdr, nil
+}
+
+func tr31HeaderToKeyBlockHeader(cmd string, header *tr31.Header) (KeyBlockHeader, error) {
+	if !isValidThalesKeyUsage(header.KeyUsage) {
+		logError(cmd + ": unsupported TR-31 key usage " + header.KeyUsage)
+
+		return KeyBlockHeader{}, errorcodes.ErrA6
+	}
+
+	if header.Algorithm != tr31.ENC_ALGORITHM_TRIPLE_DES && header.Algorithm != tr31.ENC_ALGORITHM_DES {
+		logError(cmd + ": unsupported TR-31 algorithm " + header.Algorithm)
+
+		return KeyBlockHeader{}, errorcodes.ErrA7
+	}
+
+	if len(header.ModeOfUse) != 1 || !isValidThalesModeOfUse(header.ModeOfUse[0]) {
+		logError(cmd + ": unsupported TR-31 mode of use " + header.ModeOfUse)
+
+		return KeyBlockHeader{}, errorcodes.ErrA8
+	}
+
+	if !isValidKeyVersionNum(header.VersionNum) {
+		logError(cmd + ": unsupported TR-31 key version " + header.VersionNum)
+
+		return KeyBlockHeader{}, errorcodes.ErrA9
+	}
+
+	exp, err := parseTR31Exportability(cmd, header.Exportability)
+	if err != nil {
+		return KeyBlockHeader{}, err
+	}
+
+	return KeyBlockHeader{
+		Version:       thalesKeyBlockVersion1,
+		KeyUsage:      header.KeyUsage,
+		Algorithm:     header.Algorithm[0],
+		ModeOfUse:     header.ModeOfUse[0],
+		KeyVersionNum: header.VersionNum,
+		Exportability: exp,
+	}, nil
+}
+
+func parseTR31Exportability(cmd, raw string) (byte, error) {
+	exp := byte('N')
+	if len(raw) == 1 {
+		exp = raw[0]
+	}
+
+	if exp != 'E' && exp != 'N' && exp != 'S' {
+		logError(cmd + ": unsupported TR-31 exportability")
+
+		return 0, errorcodes.ErrAA
+	}
+
+	return exp, nil
 }
 
 // sealKeyBlock wraps key, of keyType, in a TR-31 block under the clear ZMK,
