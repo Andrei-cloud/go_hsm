@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-21
+
 ### Added
 
 - Configurable HSM message header length (`1–255` bytes, default `4`) per Thales payShield 9000 v3.4 via `server.headerlength`, `GOHSM_SERVER_HEADERLENGTH`, or `go_hsm serve --header-length`, plus `server.maxmessagesize` (`GOHSM_SERVER_MAXMESSAGESIZE`, default `65535`). Message headers (ASCII, EBCDIC, or binary) are echoed verbatim by the TCP server and recorded in structured request logs via `anet/server.HeaderHandler`.
@@ -21,6 +23,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - Upgraded `github.com/andrei-cloud/anet` from `v0.3.0` to `v1.1.1` for configurable wire framing (`anet.FrameConfig`) and `anet/server.HeaderHandler`.
+
+### Fixed
+
+- CY command: stopped calling `FixKeyParity` on decrypted `U`-prefixed CVKs before `CheckKeyParity`, restoring `Err10` on bad-parity keys to match `CW` and other commands.
 
 ## [0.4.1] - 2026-11-21
 
