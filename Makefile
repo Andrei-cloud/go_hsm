@@ -2,7 +2,7 @@
 WASM_OUT_DIR := ./plugins
 PLUGIN_GEN := plugingen
 
-.PHONY: help gen plugins run run-release build test clean cli install plugin-gen
+.PHONY: help gen plugins run run-release build dist test bench bench-load clean cli install plugin-gen
 
 help: ## Display this help screen.
 	@awk 'BEGIN {FS = ":.*##"; printf "\nUsage:\n  make \033[36m<target>\033[0m\n"} /^[a-zA-Z_-]+:.*?##/ { printf "  \033[36m%-15s\033[0m %s\n", $$1, $$2 } ' $(MAKEFILE_LIST)
@@ -66,6 +66,9 @@ run: ## Start HSM server with debug logging.
 build: ## Build HSM binary.
 	CGO_ENABLED=0 go build -o bin/go_hsm ./cmd/go_hsm/main.go
 
+dist: plugins ## Build release archives with bundled WASM plugins and default config.
+	./script/package_release.sh
+
 test: ## Run tests.
 	go test -failfast -v ./...
 
@@ -75,5 +78,5 @@ bench: ## Run performance benchmarks.
 bench-load: ## Run end-to-end throughput and latency load tests.
 	go test -v -run=TestThroughputAndLatencyLoadTest ./internal/server/...
 
-clean: ## Clean built binaries and plugins.
-	rm -rf bin $(WASM_OUT_DIR)
+clean: ## Clean built binaries, release archives, and plugins.
+	rm -rf bin dist $(WASM_OUT_DIR)

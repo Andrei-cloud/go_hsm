@@ -102,7 +102,7 @@ func resolvePluginPath(cmd *cobra.Command, cfg *config.Config) string {
 		return flag.Value.String()
 	}
 
-	return cfg.Plugin.Path
+	return config.ResolvePluginDir(cfg.Plugin.Path)
 }
 
 // resolveLogSettings returns normalized log level and format, honoring explicit

@@ -14,6 +14,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - Added Key-Block LMK support to `A0` (`FFF`/`S`/`#` attributes, TDES and AES-128/192/256 keys, AES-CMAC KCV), `BU` (`FF`/`S`, `;0<KCVType>`), `HC`, `CA`, `CC`, `DC`, `EC`, `DA`, `EA`, `BK`, `JC`, `JE`, `JG`, `M6`, `M8`, `A6`, `A8` (with Exportability `'N'`/`'E'`/`'S'` enforcement), `FA`, `CW`, `CY`, and `KQ`, while keeping `HA` strictly Variant-LMK-only (`A1` on Key-Block input).
   - Added payShield v3.4 AES Key-Block PIN under LMK (`'J' + 32H`, account-bound AES-128-CBC + 3-byte AES-CMAC tag, error code `46` on invalid tag) in `pkg/cryptoutils` and `JC`/`JE`/`JG`.
   - Added optional `lmk.keyblocks` configuration (`"01"`–`"99"` -> 64-hex-char AES-256 keys) in `config.yaml`, wired into `go_hsm serve`, `keys import`, and `keys check`, with `keys check --keyblock` automatically resolving the LMK ID from header bytes `14-15` when `--lmk-id` is omitted.
+- Cross-platform release workflow (`.github/workflows/release.yml`) and packaging script (`script/package_release.sh`, `make dist`) that build self-contained release archives for Linux, macOS, and Windows (`amd64` and `arm64`) with bundled WASM plugins, default `config.yaml`, and SHA-256 `checksums.txt`, verified via native Linux/macOS/Windows live TCP smoke tests before publishing GitHub Releases.
+- Portable bundle discovery: `go_hsm` embeds its canonical default configuration (`internal/config/default_config.yaml`), searches the executable directory for `config.yaml` and relative `plugins/` directories (fixing Windows `%USERPROFILE%\.go_hsm` lookup and skipping user-home config creation when a bundled config is present), and supports build-time version injection via `-ldflags`.
 
 ## [0.5.0] - 2026-12-21
 

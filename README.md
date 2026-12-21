@@ -26,7 +26,29 @@ Request `A00001U` asks the HSM to generate a key (type `000`, mode `1`, modifier
 
 ## Getting Started
 
-### Prerequisites
+### Pre-built releases
+
+Download a self-contained archive for Linux, macOS, or Windows (`amd64` / `arm64`) from [GitHub Releases](https://github.com/andrei-cloud/go_hsm/releases). Each archive bundles the static `go_hsm` binary, all compiled `plugins/*.wasm` modules, and a default `config.yaml` — no Go or TinyGo toolchain is required.
+
+**Linux / macOS:**
+
+```bash
+tar -xzf go_hsm_<tag>_<os>_<arch>.tar.gz
+cd go_hsm_<tag>_<os>_<arch>
+./go_hsm serve
+```
+
+**Windows (PowerShell):**
+
+```powershell
+Expand-Archive go_hsm_<tag>_windows_<arch>.zip -DestinationPath .
+cd go_hsm_<tag>_windows_<arch>
+.\go_hsm.exe serve
+```
+
+`go_hsm` automatically discovers the bundled `config.yaml` and `plugins/` directory next to the executable even when launched from another working directory.
+
+### Prerequisites (building from source)
 
 | Tool | Version | Needed for |
 |------|---------|------------|
@@ -58,7 +80,7 @@ Configuration is layered; the first source that provides a value wins:
 
 1. CLI flags (only when explicitly set, e.g. `--host`, `--port`, `--header-length`)
 2. Environment variables (`GOHSM_SERVER_PORT`, `GOHSM_SERVER_HEADERLENGTH`, `GOHSM_SERVER_MAXMESSAGESIZE`, `GOHSM_LOG_LEVEL`, …)
-3. Config file: `./config.yaml`, `$HOME/.go_hsm/config.yaml`, or `/etc/go_hsm/config.yaml` (the first found; auto-created in `$HOME/.go_hsm` on first run)
+3. Config file: `./config.yaml`, `<binary-dir>/config.yaml`, `$HOME/.go_hsm/config.yaml` (or `%USERPROFILE%\.go_hsm\config.yaml` on Windows), or `/etc/go_hsm/config.yaml` (the first found; auto-created in the user config dir only when none exists)
 4. Built-in defaults
 
 <details>
@@ -326,6 +348,7 @@ plugins/              # built WASM plugins (build output, not tracked)
 make help        # list all targets
 make build       # build bin/go_hsm
 make plugins     # build all WASM plugins (CMD=NAME for a single one)
+make dist        # package Linux/macOS/Windows release bundles into dist/
 make run         # build and run the server on :1500 with debug logging
 make test        # run all Go tests
 make bench       # component + cryptographic benchmarks

@@ -3,10 +3,9 @@ package plugin
 
 import (
 	"fmt"
-	"os"
-	"path/filepath"
 	"text/tabwriter"
 
+	"github.com/andrei-cloud/go_hsm/internal/config"
 	"github.com/andrei-cloud/go_hsm/internal/hsm"
 	"github.com/andrei-cloud/go_hsm/internal/plugins"
 	"github.com/rs/zerolog"
@@ -30,16 +29,7 @@ func runListPlugins(cmd *cobra.Command, _ []string) error {
 
 	ctx := cmd.Context()
 
-	// Try development mode first (running from source).
-	pluginDir := "plugins"
-	if _, err := os.Stat(pluginDir); err != nil {
-		// Fallback to binary location.
-		exePath, err := os.Executable()
-		if err != nil {
-			return fmt.Errorf("failed to get executable path: %w", err)
-		}
-		pluginDir = filepath.Join(filepath.Dir(exePath), "plugins")
-	}
+	pluginDir := resolveListPluginDir(cmd)
 
 	// Create tabwriter for aligned output.
 	w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, 3, ' ', 0)
@@ -73,4 +63,17 @@ func runListPlugins(cmd *cobra.Command, _ []string) error {
 	}
 
 	return w.Flush()
+}
+
+func resolveListPluginDir(cmd *cobra.Command) string {
+	if flag := cmd.Flag("plugin-path"); flag != nil && flag.Changed {
+		return flag.Value.String()
+	}
+
+	pluginDir := config.Get().Plugin.Path
+	if pluginDir == "" {
+		pluginDir = "plugins"
+	}
+
+	return config.ResolvePluginDir(pluginDir)
 }

@@ -1,0 +1,675 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Dry-run version label (e.g. v0.6.0-rc.1); leave blank for dev SHA'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  GO_VERSION: "1.27.x"
+  TINYGO_VERSION: "0.45.0"
+  TINYGO_TARBALL_SHA256: "a8557e525b8b125b02ca52b6ece5ec3bd9bda8e6d9a04321a3b3a9c5c82bc8a8"
+
+jobs:
+  build:
+    name: Build Plugins & Package Release Bundles
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      plugin_count: ${{ steps.plugins.outputs.count }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Resolve release metadata
+        id: meta
+        shell: bash
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+
+          if [ "$REF_TYPE" = "tag" ]; then
+            tag="$REF_NAME"
+          elif [ -n "$INPUT_VERSION" ]; then
+            if [[ ! "$INPUT_VERSION" =~ ^[A-Za-z0-9._+-]+$ ]]; then
+              echo "Invalid version input: $INPUT_VERSION" >&2
+              exit 1
+            fi
+            tag="$INPUT_VERSION"
+          else
+            tag="v0.0.0-dev.$(git rev-parse --short HEAD)"
+          fi
+
+          version="${tag#v}"
+          is_prerelease="false"
+          if [[ "$version" == *-* ]]; then
+            is_prerelease="true"
+          fi
+
+          {
+            echo "tag=${tag}"
+            echo "version=${version}"
+            echo "is_prerelease=${is_prerelease}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Release tag: ${tag} (binary version: ${version}, prerelease: ${is_prerelease})"
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          check-latest: true
+          cache: true
+
+      - name: Verify Go modules and run unit tests
+        run: |
+          go mod verify
+          go test -race -count=1 ./...
+
+      - name: Verify plugin scaffold guardrails
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          shopt -s nullglob
+          scaffolds=(internal/commands/plugins/*/gen.go)
+          if [ "${#scaffolds[@]}" -eq 0 ]; then
+            echo "No plugin scaffolds found under internal/commands/plugins/*/gen.go" >&2
+            exit 1
+          fi
+
+          for f in "${scaffolds[@]}"; do
+            if ! grep -qx '//go:build tinygo.wasm' "$f"; then
+              echo "Missing '//go:build tinygo.wasm' build tag in $f" >&2
+              exit 1
+            fi
+            if ! grep -q '^//go:generate plugingen ' "$f"; then
+              echo "Missing '//go:generate plugingen' directive in $f" >&2
+              exit 1
+            fi
+          done
+
+          leftover=(internal/commands/plugins/*/main.go)
+          if [ "${#leftover[@]}" -gt 0 ]; then
+            echo "Generated plugin main.go files must not be committed: ${leftover[*]}" >&2
+            exit 1
+          fi
+
+          echo "Verified ${#scaffolds[@]} plugin scaffolds."
+
+      - name: Install TinyGo ${{ env.TINYGO_VERSION }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          archive="$RUNNER_TEMP/tinygo${TINYGO_VERSION}.linux-amd64.tar.gz"
+          curl -fsSL \
+            "https://github.com/tinygo-org/tinygo/releases/download/v${TINYGO_VERSION}/tinygo${TINYGO_VERSION}.linux-amd64.tar.gz" \
+            -o "$archive"
+          echo "${TINYGO_TARBALL_SHA256}  ${archive}" | sha256sum -c -
+          tar -C "$RUNNER_TEMP" -xzf "$archive"
+          rm -f "$archive"
+          echo "$RUNNER_TEMP/tinygo/bin" >> "$GITHUB_PATH"
+
+      - name: Verify TinyGo toolchain
+        run: tinygo version
+
+      - name: Cache TinyGo build cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/tinygo
+          key: tinygo-${{ runner.os }}-${{ env.TINYGO_VERSION }}-${{ env.GO_VERSION }}-${{ hashFiles('go.sum') }}
+          restore-keys: |
+            tinygo-${{ runner.os }}-${{ env.TINYGO_VERSION }}-${{ env.GO_VERSION }}-
+
+      - name: Build all WASM plugins
+        id: plugins
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          make plugins
+
+          count=0
+          for d in internal/commands/plugins/*; do
+            if [ -d "$d" ]; then
+              code="$(basename "$d")"
+              if [ ! -s "plugins/${code}.wasm" ]; then
+                echo "Expected non-empty plugins/${code}.wasm" >&2
+                exit 1
+              fi
+              count=$((count + 1))
+            fi
+          done
+
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "Working tree dirty after 'make plugins' (leftover generated files?):" >&2
+            git status --short >&2
+            exit 1
+          fi
+
+          echo "count=${count}" >> "$GITHUB_OUTPUT"
+          echo "Built ${count} WASM plugins."
+
+      - name: Smoke-test all compiled WASM plugins under wazero
+        env:
+          GO_HSM_REQUIRE_PLUGINS: "1"
+        run: go test -race -count=1 -v -run '^TestPluginManager_LoadBuiltPlugins$' ./internal/plugins/...
+
+      - name: Package cross-platform release bundles
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+
+          ./script/package_release.sh --version "$RELEASE_TAG" --out-dir dist
+          (cd dist && sha256sum -c checksums.txt)
+
+      - name: Upload release bundles artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-dist
+          path: dist/
+          if-no-files-found: error
+
+  verify:
+    name: Verify Bundle (${{ matrix.name }})
+    needs: [build]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux (amd64)
+            os: ubuntu-latest
+            goos: linux
+            goarch: amd64
+            ext: tar.gz
+          - name: macOS (arm64)
+            os: macos-latest
+            goos: darwin
+            goarch: arm64
+            ext: tar.gz
+          - name: Windows (amd64)
+            os: windows-latest
+            goos: windows
+            goarch: amd64
+            ext: zip
+    steps:
+      - name: Download release bundles
+        uses: actions/download-artifact@v8
+        with:
+          name: release-dist
+          path: dist
+
+      - name: Verify bundle on Linux/macOS
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.build.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.build.outputs.version }}
+          EXPECTED_PLUGIN_COUNT: ${{ needs.build.outputs.plugin_count }}
+          TARGET_GOOS: ${{ matrix.goos }}
+          TARGET_GOARCH: ${{ matrix.goarch }}
+          TARGET_EXT: ${{ matrix.ext }}
+        run: |
+          set -euo pipefail
+
+          bundle_name="go_hsm_${RELEASE_TAG}_${TARGET_GOOS}_${TARGET_GOARCH}"
+          archive="${bundle_name}.${TARGET_EXT}"
+
+          (
+            cd dist
+            if command -v sha256sum >/dev/null 2>&1; then
+              grep "  ${archive}\$" checksums.txt | sha256sum -c -
+            else
+              grep "  ${archive}\$" checksums.txt | shasum -a 256 -c -
+            fi
+          )
+
+          work_dir="$(mktemp -d)"
+          trap 'rm -rf "$work_dir"' EXIT
+
+          tar -xzf "dist/${archive}" -C "$work_dir"
+
+          bundle_dir="${work_dir}/${bundle_name}"
+          exe="${bundle_dir}/go_hsm"
+          test -x "$exe"
+          test -s "${bundle_dir}/config.yaml"
+          test -s "${bundle_dir}/LICENSE"
+          test -s "${bundle_dir}/README.md"
+
+          shopt -s nullglob
+          wasms=("${bundle_dir}/plugins/"*.wasm)
+          if [ "${#wasms[@]}" -ne "$EXPECTED_PLUGIN_COUNT" ]; then
+            echo "Expected ${EXPECTED_PLUGIN_COUNT} bundled plugins, got ${#wasms[@]}" >&2
+            exit 1
+          fi
+
+          caller_dir="${work_dir}/caller"
+          empty_home="${work_dir}/home"
+          mkdir -p "$caller_dir" "$empty_home"
+
+          # Verify --version and plugin list when invoked from outside the bundle directory.
+          got_version="$(cd "$caller_dir" && HOME="$empty_home" "$exe" --version)"
+          echo "Binary version output: ${got_version}"
+          if [[ "$got_version" != *"$RELEASE_VERSION"* ]]; then
+            echo "Expected version output to contain ${RELEASE_VERSION}, got: ${got_version}" >&2
+            exit 1
+          fi
+
+          plugin_list="$(cd "$caller_dir" && HOME="$empty_home" "$exe" plugin list)"
+          echo "$plugin_list"
+          for code in NC B2 A0 KQ M6 M8; do
+            if ! printf '%s\n' "$plugin_list" | grep -q "^${code}[[:space:]]"; then
+              echo "Expected plugin ${code} in 'go_hsm plugin list' output" >&2
+              exit 1
+            fi
+          done
+
+          if [ -e "${empty_home}/.go_hsm/config.yaml" ]; then
+            echo "Unexpected config created under HOME when bundled config.yaml is present" >&2
+            exit 1
+          fi
+
+          # Launch server from outside the bundle directory and run live framed TCP HSM commands.
+          EXE_PATH="$exe" CALLER_DIR="$caller_dir" EMPTY_HOME="$empty_home" python3 - <<'PY'
+          import os
+          import signal
+          import socket
+          import struct
+          import subprocess
+          import sys
+          import time
+
+          def reserve_port() -> int:
+              with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                  s.bind(("127.0.0.1", 0))
+                  return s.getsockname()[1]
+
+          def read_exact(sock: socket.socket, n: int) -> bytes:
+              buf = bytearray()
+              while len(buf) < n:
+                  chunk = sock.recv(n - len(buf))
+                  if not chunk:
+                      raise EOFError(f"unexpected EOF after {len(buf)}/{n} bytes")
+                  buf.extend(chunk)
+              return bytes(buf)
+
+          def send_hsm(sock: socket.socket, body: bytes) -> bytes:
+              sock.sendall(struct.pack("!H", len(body)) + body)
+              (resp_len,) = struct.unpack("!H", read_exact(sock, 2))
+              return read_exact(sock, resp_len)
+
+          port = reserve_port()
+          env = os.environ.copy()
+          env["HOME"] = os.environ["EMPTY_HOME"]
+
+          proc = subprocess.Popen(
+              [os.environ["EXE_PATH"], "serve", "--host", "127.0.0.1", "--port", str(port)],
+              cwd=os.environ["CALLER_DIR"],
+              env=env,
+              stdout=subprocess.PIPE,
+              stderr=subprocess.PIPE,
+              text=True,
+          )
+
+          try:
+              sock = None
+              deadline = time.monotonic() + 15.0
+              while time.monotonic() < deadline:
+                  if proc.poll() is not None:
+                      out, err = proc.communicate(timeout=5)
+                      raise RuntimeError(f"server exited early ({proc.returncode}):\nSTDOUT:\n{out}\nSTDERR:\n{err}")
+                  try:
+                      sock = socket.create_connection(("127.0.0.1", port), timeout=1.0)
+                      break
+                  except OSError:
+                      time.sleep(0.1)
+
+              if sock is None:
+                  raise TimeoutError(f"server did not listen on 127.0.0.1:{port} in time")
+
+              with sock:
+                  sock.settimeout(5.0)
+                  nc = send_hsm(sock, b"0001NC")
+                  assert nc.startswith(b"0001ND00") and nc.endswith(b"7000-E000"), f"unexpected NC: {nc!r}"
+
+                  b2 = send_hsm(sock, b"0002B20005HELLO")
+                  assert b2 == b"0002B300HELLO", f"unexpected B2: {b2!r}"
+
+                  a0 = send_hsm(sock, b"0003A00FFFS%01#72T2B00E00")
+                  assert a0.startswith(b"0003A100S1"), f"unexpected A0 Key-Block response: {a0!r}"
+
+              print("Live TCP HSM smoke tests passed (NC, B2, A0 Key-Block).")
+          finally:
+              if proc.poll() is None:
+                  proc.send_signal(signal.SIGTERM)
+                  try:
+                      proc.wait(timeout=10)
+                  except subprocess.TimeoutExpired:
+                      proc.kill()
+                      proc.wait(timeout=5)
+              if proc.returncode != 0:
+                  out, err = proc.communicate(timeout=5)
+                  print(f"Server exited with code {proc.returncode}\nSTDOUT:\n{out}\nSTDERR:\n{err}", file=sys.stderr)
+                  sys.exit(1)
+          PY
+
+      - name: Verify bundle on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ needs.build.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.build.outputs.version }}
+          EXPECTED_PLUGIN_COUNT: ${{ needs.build.outputs.plugin_count }}
+          TARGET_GOOS: ${{ matrix.goos }}
+          TARGET_GOARCH: ${{ matrix.goarch }}
+          TARGET_EXT: ${{ matrix.ext }}
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $bundleName = "go_hsm_$($env:RELEASE_TAG)_$($env:TARGET_GOOS)_$($env:TARGET_GOARCH)"
+          $archiveName = "$bundleName.$($env:TARGET_EXT)"
+          $archivePath = Join-Path "dist" $archiveName
+          $checksumLine = Get-Content (Join-Path "dist" "checksums.txt") | Where-Object { $_ -match "\s+$([regex]::Escape($archiveName))$" }
+          if (-not $checksumLine) {
+            throw "Checksum entry not found for $archiveName"
+          }
+          $expectedHash = ($checksumLine -split "\s+")[0].ToLowerInvariant()
+          $actualHash = (Get-FileHash -Algorithm SHA256 -Path $archivePath).Hash.ToLowerInvariant()
+          if ($actualHash -ne $expectedHash) {
+            throw "Checksum mismatch for ${archiveName}: got $actualHash, want $expectedHash"
+          }
+
+          $workDir = Join-Path $env:RUNNER_TEMP "verify-go-hsm-$([guid]::NewGuid().ToString('N'))"
+          $callerDir = Join-Path $workDir "caller"
+          $emptyHome = Join-Path $workDir "home"
+          New-Item -ItemType Directory -Force -Path $workDir, $callerDir, $emptyHome | Out-Null
+
+          $origUserProfile = $env:USERPROFILE
+          $origHome = $env:HOME
+          $proc = $null
+
+          try {
+            Expand-Archive -Path $archivePath -DestinationPath $workDir -Force
+
+            $bundleDir = Join-Path $workDir $bundleName
+            $exe = Join-Path $bundleDir "go_hsm.exe"
+            foreach ($req in @($exe, (Join-Path $bundleDir "config.yaml"), (Join-Path $bundleDir "LICENSE"), (Join-Path $bundleDir "README.md"))) {
+              if (-not (Test-Path -Path $req -PathType Leaf) -or (Get-Item $req).Length -le 0) {
+                throw "Missing or empty bundled file: $req"
+              }
+            }
+
+            $wasmFiles = @(Get-ChildItem -Path (Join-Path $bundleDir "plugins") -Filter "*.wasm" -File)
+            if ($wasmFiles.Count -ne [int]$env:EXPECTED_PLUGIN_COUNT) {
+              throw "Expected $($env:EXPECTED_PLUGIN_COUNT) bundled plugins, got $($wasmFiles.Count)"
+            }
+
+            $env:USERPROFILE = $emptyHome
+            $env:HOME = $emptyHome
+
+            Push-Location $callerDir
+            try {
+              $gotVersion = (& $exe --version | Out-String).Trim()
+              Write-Host "Binary version output: $gotVersion"
+              if ($gotVersion -notlike "*$($env:RELEASE_VERSION)*") {
+                throw "Expected version output to contain $($env:RELEASE_VERSION), got: $gotVersion"
+              }
+
+              $pluginList = (& $exe plugin list | Out-String)
+              Write-Host $pluginList
+              foreach ($code in @("NC", "B2", "A0", "KQ", "M6", "M8")) {
+                if ($pluginList -notmatch "(?m)^$code\s+") {
+                  throw "Expected plugin $code in 'go_hsm.exe plugin list' output"
+                }
+              }
+            } finally {
+              Pop-Location
+            }
+
+            if (Test-Path (Join-Path $emptyHome ".go_hsm\config.yaml")) {
+              throw "Unexpected config created under USERPROFILE when bundled config.yaml is present"
+            }
+
+            $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+            $listener.Start()
+            $port = ([System.Net.IPEndPoint]$listener.LocalEndpoint).Port
+            $listener.Stop()
+
+            $stdoutLog = Join-Path $workDir "server-stdout.log"
+            $stderrLog = Join-Path $workDir "server-stderr.log"
+
+            $proc = Start-Process -FilePath $exe `
+              -ArgumentList @("serve", "--host", "127.0.0.1", "--port", "$port") `
+              -WorkingDirectory $callerDir `
+              -RedirectStandardOutput $stdoutLog `
+              -RedirectStandardError $stderrLog `
+              -PassThru -NoNewWindow
+
+            function Read-Exact {
+              param([System.Net.Sockets.NetworkStream]$Stream, [int]$Count)
+              $buf = New-Object byte[] $Count
+              $offset = 0
+              while ($offset -lt $Count) {
+                $read = $Stream.Read($buf, $offset, $Count - $offset)
+                if ($read -le 0) {
+                  throw "Unexpected EOF after $offset/$Count bytes"
+                }
+                $offset += $read
+              }
+              return ,$buf
+            }
+
+            function Send-HsmFrame {
+              param([System.Net.Sockets.NetworkStream]$Stream, [string]$Body)
+              $bodyBytes = [System.Text.Encoding]::ASCII.GetBytes($Body)
+              $lenHi = [byte](($bodyBytes.Length -shr 8) -band 0xFF)
+              $lenLo = [byte]($bodyBytes.Length -band 0xFF)
+              $frame = New-Object byte[] (2 + $bodyBytes.Length)
+              $frame[0] = $lenHi
+              $frame[1] = $lenLo
+              [Array]::Copy($bodyBytes, 0, $frame, 2, $bodyBytes.Length)
+              $Stream.Write($frame, 0, $frame.Length)
+              $Stream.Flush()
+
+              $hdr = Read-Exact -Stream $Stream -Count 2
+              $respLen = ([int]$hdr[0] -shl 8) -bor [int]$hdr[1]
+              $respBytes = Read-Exact -Stream $Stream -Count $respLen
+              return [System.Text.Encoding]::ASCII.GetString($respBytes)
+            }
+
+            $client = $null
+            $deadline = (Get-Date).AddSeconds(15)
+            while ((Get-Date) -lt $deadline) {
+              if ($proc.HasExited) {
+                $out = if (Test-Path $stdoutLog) { Get-Content $stdoutLog -Raw } else { "" }
+                $err = if (Test-Path $stderrLog) { Get-Content $stderrLog -Raw } else { "" }
+                throw "Server exited early ($($proc.ExitCode)):`nSTDOUT:`n$out`nSTDERR:`n$err"
+              }
+              try {
+                $client = [System.Net.Sockets.TcpClient]::new()
+                $client.Connect("127.0.0.1", $port)
+                break
+              } catch {
+                if ($null -ne $client) { $client.Dispose(); $client = $null }
+                Start-Sleep -Milliseconds 100
+              }
+            }
+
+            if ($null -eq $client) {
+              throw "Server did not listen on 127.0.0.1:$port in time"
+            }
+
+            try {
+              $stream = $client.GetStream()
+              $stream.ReadTimeout = 5000
+              $stream.WriteTimeout = 5000
+
+              $nc = Send-HsmFrame -Stream $stream -Body "0001NC"
+              if (-not ($nc.StartsWith("0001ND00") -and $nc.EndsWith("7000-E000"))) {
+                throw "Unexpected NC response: $nc"
+              }
+
+              $b2 = Send-HsmFrame -Stream $stream -Body "0002B20005HELLO"
+              if ($b2 -ne "0002B300HELLO") {
+                throw "Unexpected B2 response: $b2"
+              }
+
+              $a0 = Send-HsmFrame -Stream $stream -Body "0003A00FFFS%01#72T2B00E00"
+              if (-not $a0.StartsWith("0003A100S1")) {
+                throw "Unexpected A0 Key-Block response: $a0"
+              }
+
+              Write-Host "Live TCP HSM smoke tests passed on Windows (NC, B2, A0 Key-Block)."
+            } finally {
+              $client.Dispose()
+            }
+          } finally {
+            if ($null -ne $proc -and -not $proc.HasExited) {
+              Stop-Process -Id $proc.Id -Force
+              $proc.WaitForExit(5000) | Out-Null
+            }
+            $env:USERPROFILE = $origUserProfile
+            $env:HOME = $origHome
+            if (Test-Path $workDir) {
+              Remove-Item -Recurse -Force $workDir
+            }
+          }
+
+  release:
+    name: Publish GitHub Release
+    needs: [build, verify]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Download release bundles
+        uses: actions/download-artifact@v8
+        with:
+          name: release-dist
+          path: dist
+
+      - name: Verify checksums before publishing
+        run: (cd dist && sha256sum -c checksums.txt)
+
+      - name: Prepare release notes
+        id: notes
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.build.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          notes_file="$RUNNER_TEMP/release-notes.md"
+          changelog_section="$RUNNER_TEMP/changelog-section.md"
+
+          awk -v ver="$RELEASE_VERSION" '
+            BEGIN { found = 0; prefix = "## [" ver "]" }
+            index($0, prefix) == 1 { found = 1; next }
+            found && ($0 ~ /^## \[/ || $0 ~ /^\[[^]]+\]: /) { exit }
+            found { print }
+          ' CHANGELOG.md > "$changelog_section"
+
+          has_changelog="false"
+          if grep -q '[^[:space:]]' "$changelog_section"; then
+            has_changelog="true"
+            cat "$changelog_section" > "$notes_file"
+            printf '\n' >> "$notes_file"
+          else
+            : > "$notes_file"
+          fi
+
+          cat >> "$notes_file" <<EOF
+          ## Bundled Release Archives
+
+          Each archive is self-contained and ready to deploy on Linux, macOS, or Windows without Go or TinyGo installed. It includes:
+
+          - \`go_hsm\` (or \`go_hsm.exe\` on Windows) — static \`CGO_ENABLED=0\` binary
+          - \`plugins/*.wasm\` — all compiled HSM command WASM plugins
+          - \`config.yaml\` — default server, plugin, logging, and LMK configuration
+          - \`LICENSE\` and \`README.md\`
+
+          ### Quick Start
+
+          **Linux / macOS:**
+          \`\`\`bash
+          tar -xzf go_hsm_${RELEASE_TAG}_<os>_<arch>.tar.gz
+          cd go_hsm_${RELEASE_TAG}_<os>_<arch>
+          ./go_hsm serve
+          \`\`\`
+
+          **Windows (PowerShell):**
+          \`\`\`powershell
+          Expand-Archive go_hsm_${RELEASE_TAG}_windows_<arch>.zip -DestinationPath .
+          cd go_hsm_${RELEASE_TAG}_windows_<arch>
+          .\go_hsm.exe serve
+          \`\`\`
+
+          Verify archive integrity with \`checksums.txt\` (\`sha256sum -c checksums.txt\` or \`shasum -a 256 -c checksums.txt\`).
+          EOF
+
+          {
+            echo "file=${notes_file}"
+            echo "has_changelog=${has_changelog}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.build.outputs.tag }}
+          IS_PRERELEASE: ${{ needs.build.outputs.is_prerelease }}
+          NOTES_FILE: ${{ steps.notes.outputs.file }}
+          HAS_CHANGELOG: ${{ steps.notes.outputs.has_changelog }}
+        run: |
+          set -euo pipefail
+
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" dist/* --clobber
+            if [ "$HAS_CHANGELOG" = "true" ]; then
+              gh release edit "$RELEASE_TAG" --notes-file "$NOTES_FILE"
+            fi
+          else
+            args=(
+              release create "$RELEASE_TAG"
+              dist/*
+              --verify-tag
+              --title "go_hsm ${RELEASE_TAG}"
+            )
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              args+=(--prerelease)
+            fi
+            if [ "$HAS_CHANGELOG" = "true" ]; then
+              args+=(--notes-file "$NOTES_FILE")
+            else
+              args+=(--generate-notes --notes "$(cat "$NOTES_FILE")")
+            fi
+            gh "${args[@]}"
+          fi
