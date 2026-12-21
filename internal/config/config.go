@@ -35,7 +35,7 @@ const (
 	defaultExecutionTimeout      = 2 * time.Second
 	defaultPoolSize              = 10
 	configDirPerm                = 0o755
-	configFilePerm               = 0o644
+	configFilePerm               = 0o600
 	lmkIDLen                     = 2
 	aes256KeyHexLen              = 64
 	reservedVariantLMKID         = "00"
