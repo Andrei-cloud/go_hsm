@@ -12,7 +12,7 @@ import (
 // Release builds override this value at link time via -ldflags.
 //
 //nolint:gochecknoglobals // Version is overridden at build time via -ldflags.
-var Version = "0.5.0"
+var Version = "0.6.0"
 
 // NewRootCommand creates and returns the root command with all subcommands.
 func NewRootCommand() (*cobra.Command, error) {
