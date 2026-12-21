@@ -135,14 +135,17 @@ func resetConfigStateForTest(t *testing.T) {
 	origV := viperInst
 	origFile := configFile
 	origData := configData
+	origExeDir := executableDirFunc
 
 	t.Cleanup(func() {
 		viperInst = origV
 		configFile = origFile
 		configData = origData
+		executableDirFunc = origExeDir
 	})
 
 	viperInst = newViper()
+	configFile = ""
 }
 
 func writeTempConfig(t *testing.T, name, content string) string {
@@ -359,5 +362,138 @@ func TestConfig_KeyBlockLMKs(t *testing.T) {
 				t.Fatalf("Initialize() error = %v, want %v", err, testCase.wantErr)
 			}
 		})
+	}
+}
+
+func TestConfig_DefaultConfigYAMLMatchesDefaults(t *testing.T) {
+	resetConfigStateForTest(t)
+
+	var expected Config
+	if err := newViper().Unmarshal(&expected); err != nil {
+		t.Fatalf("unmarshal defaults: %v", err)
+	}
+
+	cfgPath := writeTempConfig(t, "default_config.yaml", string(defaultConfigYAML))
+	SetConfigFile(cfgPath)
+
+	if err := Initialize(); err != nil {
+		t.Fatalf("Initialize() with embedded default_config.yaml error = %v", err)
+	}
+
+	got := Get()
+	if got.Server != expected.Server {
+		t.Errorf("Server = %+v, want %+v", got.Server, expected.Server)
+	}
+
+	if got.Plugin != expected.Plugin {
+		t.Errorf("Plugin = %+v, want %+v", got.Plugin, expected.Plugin)
+	}
+
+	if got.Log != expected.Log {
+		t.Errorf("Log = %+v, want %+v", got.Log, expected.Log)
+	}
+}
+
+func TestConfig_ExecutableDirDiscoveryAndPrecedence(t *testing.T) {
+	t.Run("loads config from executable directory without writing HOME", func(t *testing.T) {
+		resetConfigStateForTest(t)
+
+		workDir := t.TempDir()
+		exeDir := t.TempDir()
+		homeDir := t.TempDir()
+
+		t.Chdir(workDir)
+		t.Setenv("HOME", homeDir)
+		t.Setenv("USERPROFILE", homeDir)
+
+		executableDirFunc = func() string { return exeDir }
+
+		exeCfg := "server:\n  port: 2600\nplugin:\n  path: bundled-plugins\n"
+		if err := os.WriteFile(filepath.Join(exeDir, "config.yaml"), []byte(exeCfg), 0o600); err != nil {
+			t.Fatalf("write exe config: %v", err)
+		}
+
+		if err := Initialize(); err != nil {
+			t.Fatalf("Initialize() error = %v", err)
+		}
+
+		cfg := Get()
+		if cfg.Server.Port != 2600 {
+			t.Errorf("Server.Port = %d, want 2600 from executable dir", cfg.Server.Port)
+		}
+
+		if cfg.Plugin.Path != "bundled-plugins" {
+			t.Errorf("Plugin.Path = %q, want bundled-plugins", cfg.Plugin.Path)
+		}
+
+		homeCfgPath := filepath.Join(homeDir, ".go_hsm", "config.yaml")
+		if _, err := os.Stat(homeCfgPath); !os.IsNotExist(err) {
+			t.Errorf("expected no HOME config to be created when executable dir config exists")
+		}
+	})
+
+	t.Run("working directory config overrides executable directory", func(t *testing.T) {
+		resetConfigStateForTest(t)
+
+		workDir := t.TempDir()
+		exeDir := t.TempDir()
+
+		t.Chdir(workDir)
+
+		executableDirFunc = func() string { return exeDir }
+
+		if err := os.WriteFile(filepath.Join(exeDir, "config.yaml"), []byte("server:\n  port: 2600\n"), 0o600); err != nil {
+			t.Fatalf("write exe config: %v", err)
+		}
+
+		if err := os.WriteFile(filepath.Join(workDir, "config.yaml"), []byte("server:\n  port: 2700\n"), 0o600); err != nil {
+			t.Fatalf("write cwd config: %v", err)
+		}
+
+		if err := Initialize(); err != nil {
+			t.Fatalf("Initialize() error = %v", err)
+		}
+
+		if got := Get().Server.Port; got != 2700 {
+			t.Errorf("Server.Port = %d, want 2700 from working dir", got)
+		}
+	})
+}
+
+func TestResolvePluginDir(t *testing.T) {
+	resetConfigStateForTest(t)
+
+	workDir := t.TempDir()
+	exeDir := t.TempDir()
+	absDir := t.TempDir()
+
+	t.Chdir(workDir)
+
+	executableDirFunc = func() string { return exeDir }
+
+	exePlugins := filepath.Join(exeDir, "plugins")
+	if err := os.MkdirAll(exePlugins, 0o750); err != nil {
+		t.Fatalf("mkdir exe plugins: %v", err)
+	}
+
+	if got := ResolvePluginDir(absDir); got != absDir {
+		t.Errorf("ResolvePluginDir(abs) = %q, want %q", got, absDir)
+	}
+
+	if got := ResolvePluginDir("plugins"); got != exePlugins {
+		t.Errorf("ResolvePluginDir(missing cwd) = %q, want %q", got, exePlugins)
+	}
+
+	if got := ResolvePluginDir("does-not-exist"); got != "does-not-exist" {
+		t.Errorf("ResolvePluginDir(missing everywhere) = %q, want %q", got, "does-not-exist")
+	}
+
+	cwdPlugins := filepath.Join(workDir, "plugins")
+	if err := os.MkdirAll(cwdPlugins, 0o750); err != nil {
+		t.Fatalf("mkdir cwd plugins: %v", err)
+	}
+
+	if got := ResolvePluginDir("plugins"); got != "plugins" {
+		t.Errorf("ResolvePluginDir(existing cwd) = %q, want %q", got, "plugins")
 	}
 }

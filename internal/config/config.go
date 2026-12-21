@@ -1,11 +1,13 @@
 package config
 
 import (
+	_ "embed"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -50,11 +52,14 @@ var (
 	ErrInvalidLMKKey = errors.New("invalid key-block LMK key")
 )
 
-//nolint:gochecknoglobals // config holds the process-wide configuration singleton.
+//nolint:gochecknoglobals // config holds the process-wide configuration singleton and embedded default YAML.
 var (
-	configData Config
-	viperInst  = newViper()
-	configFile string
+	//go:embed default_config.yaml
+	defaultConfigYAML []byte
+	configData        Config
+	viperInst         = newViper()
+	configFile        string
+	executableDirFunc = defaultExecutableDir
 )
 
 // Config holds all configuration settings.
@@ -126,22 +131,11 @@ func Initialize() error {
 	if configFile != "" {
 		viperInst.SetConfigFile(configFile)
 	} else {
-		viperInst.SetConfigFile("")
-		viperInst.SetConfigName("config")
-		viperInst.SetConfigType("yaml")
-		viperInst.AddConfigPath(".")
-		viperInst.AddConfigPath("$HOME/.go_hsm")
-		viperInst.AddConfigPath("/etc/go_hsm/")
-
-		if err := ensureConfig(); err != nil {
-			return fmt.Errorf("error creating config file: %w", err)
-		}
+		configureDefaultSearchPaths(viperInst)
 	}
 
-	if err := viperInst.ReadInConfig(); err != nil {
-		if _, ok := errors.AsType[viper.ConfigFileNotFoundError](err); !ok {
-			return fmt.Errorf("error reading config file: %w", err)
-		}
+	if err := readOrEnsureConfig(viperInst); err != nil {
+		return err
 	}
 
 	var loaded Config
@@ -156,6 +150,91 @@ func Initialize() error {
 	configData = loaded
 
 	return nil
+}
+
+func configureDefaultSearchPaths(inst *viper.Viper) {
+	inst.SetConfigFile("")
+	inst.SetConfigName("config")
+	inst.SetConfigType("yaml")
+	inst.AddConfigPath(".")
+
+	if exeDir := executableDirFunc(); exeDir != "" {
+		inst.AddConfigPath(exeDir)
+	}
+
+	if homeDir, err := os.UserHomeDir(); err == nil && homeDir != "" {
+		inst.AddConfigPath(filepath.Join(homeDir, ".go_hsm"))
+	}
+
+	if runtime.GOOS != "windows" {
+		inst.AddConfigPath("/etc/go_hsm/")
+	}
+}
+
+func readOrEnsureConfig(inst *viper.Viper) error {
+	err := inst.ReadInConfig()
+	if err == nil {
+		return nil
+	}
+
+	if _, notFound := errors.AsType[viper.ConfigFileNotFoundError](err); !notFound {
+		return fmt.Errorf("error reading config file: %w", err)
+	}
+
+	if configFile != "" {
+		return nil
+	}
+
+	if err := ensureConfig(); err != nil {
+		return fmt.Errorf("error creating config file: %w", err)
+	}
+
+	if err := inst.ReadInConfig(); err != nil {
+		if _, notFound := errors.AsType[viper.ConfigFileNotFoundError](err); !notFound {
+			return fmt.Errorf("error reading config file: %w", err)
+		}
+	}
+
+	return nil
+}
+
+func defaultExecutableDir() string {
+	exePath, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+
+	if resolved, err := filepath.EvalSymlinks(exePath); err == nil {
+		exePath = resolved
+	}
+
+	return filepath.Dir(exePath)
+}
+
+// ResolvePluginDir returns path if it is empty, absolute, or already exists
+// relative to the current working directory. Otherwise, if a directory exists
+// at path relative to the executable's directory, that path is returned so
+// release bundles work regardless of the caller's working directory.
+func ResolvePluginDir(path string) string {
+	if path == "" || filepath.IsAbs(path) {
+		return path
+	}
+
+	if info, err := os.Stat(path); err == nil && info.IsDir() {
+		return path
+	}
+
+	exeDir := executableDirFunc()
+	if exeDir == "" {
+		return path
+	}
+
+	candidate := filepath.Join(exeDir, path)
+	if info, err := os.Stat(candidate); err == nil && info.IsDir() {
+		return candidate
+	}
+
+	return path
 }
 
 // Validate checks that loaded configuration values are within supported ranges.
@@ -275,30 +354,7 @@ func ensureConfig() error {
 
 	defaultPath := filepath.Join(configDir, "config.yaml")
 	if _, err := os.Stat(defaultPath); os.IsNotExist(err) {
-		defaultConfig := `# GO HSM Configuration File
-server:
-  host: localhost
-  port: 1500
-  headerlength: 4
-  maxmessagesize: 65535
-  maxconns: 1000
-  maxconcurrenthandlers: 10000
-  readtimeout: 30s
-  writetimeout: 30s
-  idletimeout: 0s
-  keepaliveinterval: 30s
-  shutdowntimeout: 5s
-
-plugin:
-  path: plugins
-  executiontimeout: 2s
-  poolsize: 10
-
-log:
-  level: info
-  format: human
-`
-		if err := os.WriteFile(defaultPath, []byte(defaultConfig), configFilePerm); err != nil {
+		if err := os.WriteFile(defaultPath, defaultConfigYAML, configFilePerm); err != nil {
 			return fmt.Errorf("write default config file: %w", err)
 		}
 	}

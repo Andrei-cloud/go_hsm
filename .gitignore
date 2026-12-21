@@ -4,6 +4,7 @@
 go_hsm.code-workspace
 
 bin/*
+dist/
 
 *.json
 bin/go_hsm

@@ -1,0 +1,29 @@
+# GO HSM Configuration File
+server:
+  host: localhost
+  port: 1500
+  headerlength: 4
+  maxmessagesize: 65535
+  maxconns: 1000
+  maxconcurrenthandlers: 10000
+  readtimeout: 30s
+  writetimeout: 30s
+  idletimeout: 0s
+  keepaliveinterval: 30s
+  shutdowntimeout: 5s
+
+plugin:
+  path: plugins
+  executiontimeout: 2s
+  poolsize: 10
+
+log:
+  level: info
+  format: human
+
+# Optional: register or override AES-256 Key-Block LMK slots ("01"-"99"; "00" is reserved for Variant LMK).
+# Slot "01" is preloaded with the built-in test AES-256 Key-Block LMK by default.
+# lmk:
+#   keyblocks:
+#     "01": "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"
+#     "02": "FEDCBA9876543210FEDCBA9876543210FEDCBA9876543210FEDCBA9876543210"

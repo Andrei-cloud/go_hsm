@@ -8,13 +8,19 @@ import (
 	"github.com/spf13/cobra"
 )
 
+// Version is the application version reported by --version.
+// Release builds override this value at link time via -ldflags.
+//
+//nolint:gochecknoglobals // Version is overridden at build time via -ldflags.
+var Version = "0.5.0"
+
 // NewRootCommand creates and returns the root command with all subcommands.
 func NewRootCommand() (*cobra.Command, error) {
 	var cfgFile string
 
 	rootCmd := &cobra.Command{
 		Use:     "go_hsm",
-		Version: "0.5.0",
+		Version: Version,
 		Short:   "Hardware Security Module server and utilities",
 		Long: `A flexible HSM server and utility tool for PIN block operations 
 and other cryptographic functions for payment card processing.`,
@@ -33,7 +39,12 @@ and other cryptographic functions for payment card processing.`,
 
 	// Add persistent flags that affect all commands.
 	rootCmd.PersistentFlags().
-		StringVar(&cfgFile, "config", "", "config file (default is $HOME/.go_hsm/config.yaml)")
+		StringVar(
+			&cfgFile,
+			"config",
+			"",
+			"config file (default searches ./config.yaml, binary dir, $HOME/.go_hsm/config.yaml)",
+		)
 
 	// Add global flags that can override config file settings.
 	rootCmd.PersistentFlags().
